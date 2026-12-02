@@ -57,6 +57,10 @@ junos_upgrader = ["data/*.yml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "-m 'not live_lab'"
+markers = [
+    "live_lab: opt-in integration tests against real vJunos-switch / vQFX Containerlab nodes",
+]
 
 [tool.ruff]
 line-length = 100

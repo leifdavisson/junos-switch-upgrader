@@ -71,6 +71,7 @@ class UpgradeOptions:
     allow_aaa_only_ssh: bool = False
     dry_run: bool = False
     state_lock: threading.Lock | None = None
+    progress_cb: Callable[[str], None] | None = None
 
 
 TransportFactory = Callable[[SwitchRecord], SwitchTransport]
@@ -193,6 +194,13 @@ def upgrade_single_switch(
         if not opts.dry_run and persist_fn is not None:
             persist_fn()
 
+    def _report(msg: str) -> None:
+        if opts.progress_cb is not None:
+            try:
+                opts.progress_cb(f"[{work_sw.hostname}] {msg}")
+            except Exception:  # noqa: BLE001
+                pass
+
     pending_hops = list(compute_remaining_hops(work_sw.current_version, policy))
     if not pending_hops:
         with _locked():
@@ -238,6 +246,7 @@ def upgrade_single_switch(
         use_fast_pre = opts.fast_intermediate_hops and executed_hops > 0
         use_fast_post = opts.fast_intermediate_hops and has_more_hops
 
+        _report(f"Connecting over SSH ({work_sw.management_ip}) for hop {hop.target_version}...")
         try:
             transport.connect()
         except Exception as exc:  # noqa: BLE001
@@ -248,6 +257,7 @@ def upgrade_single_switch(
             return work_sw
 
         try:
+            _report(f"Running pre-upgrade health & storage checks for {hop.target_version}...")
             pre_ver = work_sw.current_version
             pre_checks = driver.precheck(
                 transport=transport,
@@ -311,6 +321,7 @@ def upgrade_single_switch(
                 _persist()
                 return work_sw
 
+            _report("Capturing baseline telemetry & backing up configuration...")
             pre_baseline = driver.collect_baseline(
                 transport, ev_dir / "pre", fast_delta=use_fast_pre
             )
@@ -455,6 +466,7 @@ def upgrade_single_switch(
                         work_sw.staged_checksum = ""
 
             if transfer is None:
+                _report(f"Transferring {hop.package_filename}...")
                 transfer = driver.stage_package(
                     transport=transport,
                     switch=work_sw,
@@ -466,6 +478,7 @@ def upgrade_single_switch(
                     transfer_mode=opts.transfer_mode,
                 )
                 if transfer.remote_staged_path:
+                    _report(f"Verifying checksum on {transfer.remote_staged_path}...")
                     ok_chk, chk_msg = driver.verify_staged_checksum(
                         transport,
                         transfer.remote_staged_path,
@@ -491,6 +504,9 @@ def upgrade_single_switch(
                 work_sw.state = SwitchState.INSTALLING
             _persist()
 
+            _report(
+                f"Installing {hop.package_filename} ({transfer.mode_used}) & rebooting — this may take 5–10 min..."
+            )
             ok_install, install_msg = driver.install_and_reboot(transport, hop, transfer)
             if not ok_install:
                 with _locked():
@@ -513,6 +529,9 @@ def upgrade_single_switch(
         finally:
             transport.disconnect()
 
+        _report(
+            f"Switch rebooting — waiting for SSH to return (timeout {policy.boot_timeout_seconds}s)..."
+        )
         if not _wait_for_reboot(
             transport,
             timeout_seconds=policy.boot_timeout_seconds,
@@ -529,8 +548,12 @@ def upgrade_single_switch(
             return work_sw
 
         if opts.post_settle_seconds > 0:
+            _report(
+                f"Switch back online — settling {int(opts.post_settle_seconds)}s before post-checks..."
+            )
             time.sleep(opts.post_settle_seconds)
 
+        _report("Reconnecting SSH for post-upgrade verification...")
         post_conn_err = _reconnect_post_reboot(
             transport,
             poll_interval=opts.reboot_poll_interval,
@@ -544,6 +567,7 @@ def upgrade_single_switch(
             return work_sw
 
         try:
+            _report("Capturing post-upgrade telemetry & diffing config...")
             post_baseline = driver.collect_baseline(
                 transport, ev_dir / "post", fast_delta=use_fast_post
             )
@@ -583,11 +607,15 @@ def upgrade_single_switch(
                 refresh_switch_plan(work_sw, policies, exclusions)
 
             # Only save rescue configuration & refresh recovery.txt AFTER postchecks pass and version updates
+            _report(
+                f"Hop {hop.target_version} validated — saving rescue config & recovery sheet..."
+            )
             driver.backup_and_recovery(
                 transport, work_sw, policy, cfg_post_dir, post_baseline, save_rescue=True
             )
 
             if opts.refresh_snapshot and work_sw.state == SwitchState.COMPLETED:
+                _report("Refreshing OAM/VMHost recovery snapshot...")
                 try:
                     ok_snap, snap_msg = driver.refresh_recovery_snapshot(transport, policy)
                     with _locked():

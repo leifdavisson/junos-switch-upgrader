@@ -2097,3 +2097,212 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
     assert reloaded.last_error == ""
 
 
+def test_discover_live_targets_progress_callback(tmp_path: Path, monkeypatch) -> None:
+    """discover_live_targets emits reassuring live progress milestones across mixed hosts."""
+    import junos_upgrader.inventory as inv_mod
+    from junos_upgrader.junos_client import CredentialSet
+
+    monkeypatch.setattr(inv_mod, "_tcp_ssh_open", lambda host, _port, _t: host != "192.0.2.99")
+
+    def _fake_probe_detailed(
+        host: str, _creds, site: str, *, port: int = 22
+    ) -> tuple[SwitchRecord | None, str]:
+        if host == "192.0.2.10":
+            return _make_sw("SW_LAB_01", "ex3400-48p", "23.2R2-S3", ip=host), "junos"
+        if host == "192.0.2.11":
+            return _make_sw("FW_LAB_01", "srx300", "23.4R2-S3", ip=host), "junos"
+        if host == "192.0.2.12":
+            return None, "auth_failed"
+        if host == "192.0.2.20":
+            return None, "non_junos"
+        return None, "unreachable"
+
+    monkeypatch.setattr(inv_mod, "_probe_single_switch_detailed", _fake_probe_detailed)
+
+    events: list[str] = []
+    out_manifest = tmp_path / "site-inventory.json"
+    records = inv_mod.discover_live_targets(
+        ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.20", "192.0.2.21", "192.0.2.99"],
+        [CredentialSet(username="netops", password="pw")],
+        RELEASES_YML,
+        out_manifest,
+        site_name="LAB",
+        progress_cb=events.append,
+    )
+    assert len(records) == 2
+    joined = "\n".join(events)
+    assert "Crawling 6 target(s)" in joined
+    assert "Found 5 host(s) with SSH open" in joined
+    assert "Found Junos switch: SW_LAB_01 (192.0.2.10)" in joined
+    assert "Found Juniper device (no switch upgrade policy): FW_LAB_01 (192.0.2.11)" in joined
+    assert (
+        "Probed 5/5 SSH host(s) (2 Junos, 1 auth failed, 1 non-Junos, 1 timeout/err)" in joined
+    )
+    assert "Auth failed on 1 SSH host(s): 192.0.2.12" in joined
+    assert "Building topology graph & saving 2 switch(es)" in joined
+
+    # Larger target sweep emits periodic TCP crawl heartbeats
+    big_events: list[str] = []
+    inv_mod.discover_live_targets(
+        [f"192.0.2.{i}" for i in range(1, 71)],
+        [CredentialSet(username="netops", password="pw")],
+        RELEASES_YML,
+        tmp_path / "big-inventory.json",
+        site_name="LAB",
+        progress_cb=big_events.append,
+    )
+    assert any("Crawled 32/70 target(s)" in e for e in big_events)
+
+
+def test_probe_single_switch_detailed_mixed_environment(monkeypatch) -> None:
+    """_probe_single_switch_detailed classifies auth_failed, non_junos, and unreachable cleanly."""
+    from netmiko import NetmikoAuthenticationException
+
+    import junos_upgrader.inventory as inv_mod
+    from junos_upgrader.junos_client import CredentialSet
+
+    class _MixedTransport:
+        def __init__(self, host: str, credentials, port: int = 22) -> None:
+            self.host = host
+            self.disconnected = False
+
+        def connect(self) -> None:
+            if self.host == "192.0.2.1":
+                raise NetmikoAuthenticationException("bad password")
+            if self.host == "192.0.2.2":
+                raise RuntimeError("Non-Junos SSH peer on 192.0.2.2:22: bad command name")
+            if self.host == "192.0.2.4":
+                raise TimeoutError("timed out")
+
+        def run_command(self, cmd: str) -> str:
+            # 192.0.2.3 simulates a Linux/bash peer where `set cli screen-length 0` silently succeeded
+            return f"bash: {cmd.split()[0]}: command not found"
+
+        def disconnect(self) -> None:
+            self.disconnected = True
+
+    monkeypatch.setattr(inv_mod, "NetmikoJunosTransport", _MixedTransport)
+    creds = [CredentialSet(username="netops", password="pw")]
+
+    assert inv_mod._probe_single_switch_detailed("192.0.2.1", creds, "LAB") == (None, "auth_failed")
+    assert inv_mod._probe_single_switch_detailed("192.0.2.2", creds, "LAB") == (None, "non_junos")
+    assert inv_mod._probe_single_switch_detailed("192.0.2.3", creds, "LAB") == (None, "non_junos")
+    assert inv_mod._probe_single_switch_detailed("192.0.2.4", creds, "LAB") == (None, "unreachable")
+
+
+def test_upgrade_single_switch_progress_callback(tmp_path: Path) -> None:
+    """upgrade_single_switch emits stage-by-stage progress messages for operators."""
+    base_url, policies, exclusions = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = compute_remaining_hops("23.2R2-S3", pol)[0]
+
+    fw_dir = tmp_path / "fw"
+    pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
+    _, md5_hex, _ = create_valid_tgz(pkg_path, comment="arm-32")
+    hop.checksum = md5_hex
+
+    sw = _make_sw("SW_PROG_01", "ex3400-48p", "23.2R2-S3")
+    tr = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        checksums_by_filename={hop.package_filename: md5_hex},
+    )
+    events: list[str] = []
+    opts = UpgradeOptions(
+        firmware_base_url=base_url,
+        firmware_dir=fw_dir,
+        evidence_root=tmp_path / "ev",
+        config_root=tmp_path / "cfg",
+        manifest_path=tmp_path / "manifest.json",
+        change_number="CHG_PROG",
+        operator="netops",
+        transfer_mode="scp",
+        require_release_notes=False,
+        allow_unverified_checksums=True,
+        reboot_poll_interval=0.0,
+        reboot_wait_down_seconds=0.0,
+        post_settle_seconds=0.0,
+        reconnect_timeout_seconds=0.0,
+        progress_cb=events.append,
+    )
+    res = upgrade_single_switch(sw, pol, exclusions, policies, tr, opts)
+    assert res.state == SwitchState.COMPLETED
+    joined = "\n".join(events)
+    assert "[SW_PROG_01] Connecting over SSH" in joined
+    assert "[SW_PROG_01] Running pre-upgrade" in joined
+    assert "[SW_PROG_01] Transferring " in joined
+    assert "[SW_PROG_01] Installing " in joined
+    assert "[SW_PROG_01] Switch rebooting" in joined
+    assert "[SW_PROG_01] Capturing post-upgrade telemetry" in joined
+    assert f"[SW_PROG_01] Hop {hop.target_version} validated" in joined
+
+
+def test_netmiko_transport_rejects_non_junos_peer(monkeypatch) -> None:
+    """NetmikoJunosTransport.connect() aborts cleanly on non-Junos CLI error responses."""
+    import netmiko
+
+    from junos_upgrader.junos_client import CredentialSet, NetmikoJunosTransport
+
+    disconnected = {"called": False}
+
+    class _FakeMikroTikConn:
+        def send_command(self, _cmd: str, **_kwargs) -> str:
+            return "bad command name set (line 1 column 1)"
+
+        def disconnect(self) -> None:
+            disconnected["called"] = True
+
+    monkeypatch.setattr(netmiko, "ConnectHandler", lambda **_kwargs: _FakeMikroTikConn())
+    transport = NetmikoJunosTransport(
+        "192.0.2.1",
+        [CredentialSet(username="admin", password="pw")],
+    )
+    with pytest.raises(RuntimeError, match="Non-Junos SSH peer"):
+        transport.connect()
+    assert disconnected["called"] is True
+    assert transport._conn is None
+
+
+def test_netmiko_transport_recovers_from_freebsd_csh_prompt(monkeypatch) -> None:
+    """root login landing in FreeBSD csh (`%` prompt) enters `cli` instead of false non-Junos skip."""
+    import netmiko
+
+    from junos_upgrader.junos_client import CredentialSet, NetmikoJunosTransport
+
+    cmds: list[str] = []
+
+    class _FakeCshJunosConn:
+        def __init__(self) -> None:
+            self.in_cli = False
+
+        def find_prompt(self) -> str:
+            return "root@desktop-switch> " if self.in_cli else "root@desktop-switch:RE:0% "
+
+        def send_command(self, cmd: str, **_kwargs) -> str:
+            cmds.append(cmd)
+            if cmd == "cli":
+                self.in_cli = True
+                return "{master:0}\n"
+            if cmd == "set cli screen-length 0" and not self.in_cli:
+                return "set: Syntax Error."
+            return "Screen length set to 0"
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setattr(netmiko, "ConnectHandler", lambda **_kwargs: _FakeCshJunosConn())
+    transport = NetmikoJunosTransport(
+        "192.0.2.3",
+        [CredentialSet(username="root", password="pw")],
+    )
+    transport.connect()
+    assert "cli" in cmds
+    assert cmds.count("set cli screen-length 0") == 2
+    assert "set cli screen-width 511" in cmds
+    assert transport.connected_username == "root"
+
+
+

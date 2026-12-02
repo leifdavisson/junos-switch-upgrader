@@ -1,0 +1,28 @@
+# 2-node spine/leaf vJunos-switch topology for live junos-switch-upgrader smoke testing.
+# Build the image first with srl-labs/vrnetlab (vrnetlab/juniper/vjunosswitch):
+#   make docker-image
+# Deploy:
+#   sudo clab deploy -t lab/vjunos-smoke.clab.yml
+# Destroy:
+#   sudo clab destroy -t lab/vjunos-smoke.clab.yml --cleanup
+
+name: junos-upgrader-vjunos
+
+mgmt:
+  network: junos-upgrader-mgmt
+  ipv4-subnet: 198.51.100.0/24
+
+topology:
+  nodes:
+    spine-01:
+      kind: juniper_vjunosswitch
+      image: vrnetlab/juniper_vjunos-switch:latest
+      mgmt-ipv4: 198.51.100.11
+    leaf-01:
+      kind: juniper_vjunosswitch
+      image: vrnetlab/juniper_vjunos-switch:latest
+      mgmt-ipv4: 198.51.100.12
+
+  links:
+    # Inter-switch link for LLDP discovery & leaf-first topology wave testing
+    - endpoints: ["spine-01:eth1", "leaf-01:eth1"]
