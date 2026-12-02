@@ -1,0 +1,20 @@
+# Legacy Junos 18.x vQFX topology for testing 18.x SSH/Paramiko KEX, ELS, and CLI parsing.
+# Build the image first with srl-labs/vrnetlab (vrnetlab/juniper/vqfx):
+#   make docker-image
+# Deploy:
+#   sudo clab deploy -t lab/vqfx18-smoke.clab.yml
+# Destroy:
+#   sudo clab destroy -t lab/vqfx18-smoke.clab.yml --cleanup
+
+name: junos-upgrader-vqfx18
+
+mgmt:
+  network: junos-upgrader-vqfx18-mgmt
+  ipv4-subnet: 203.0.113.0/24
+
+topology:
+  nodes:
+    vqfx18-leaf-01:
+      kind: juniper_vqfx
+      image: vrnetlab/juniper_vqfx:18.1R1.9
+      mgmt-ipv4: 203.0.113.11

@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,11 @@ from junos_upgrader.models import (
     validate_safe_path_segment,
 )
 from junos_upgrader.packages import extract_switch_arch
-from junos_upgrader.planner import load_release_catalog, refresh_switch_plan
+from junos_upgrader.planner import (
+    load_release_catalog,
+    match_platform_policy,
+    refresh_switch_plan,
+)
 from junos_upgrader.topology import build_topology_graph
 
 logger = logging.getLogger(__name__)
@@ -266,35 +271,51 @@ def _parse_version_text(ver_text: str) -> tuple[str, str, str]:
     )
 
 
-def _probe_single_switch(
+def _probe_single_switch_detailed(
     host: str,
     credentials: list[CredentialSet],
     site_name: str,
     *,
     port: int = 22,
-) -> SwitchRecord | None:
-    from netmiko import NetmikoBaseException
+) -> tuple[SwitchRecord | None, str]:
+    """Probe one SSH host and return ``(record_or_none, status)``.
+
+    Status is one of ``"junos"``, ``"auth_failed"``, ``"non_junos"``, or ``"unreachable"``.
+    """
+    from netmiko import NetmikoAuthenticationException, NetmikoBaseException
     from paramiko import SSHException
 
     transport = NetmikoJunosTransport(host=host, credentials=credentials, port=port)
     try:
         transport.connect()
-    except (OSError, RuntimeError, NetmikoBaseException, SSHException, EOFError) as exc:
+    except NetmikoAuthenticationException as exc:
+        logger.debug("Discovery auth failed for %s:%d: %s", host, port, exc)
+        return None, "auth_failed"
+    except RuntimeError as exc:
+        if "non-junos" in str(exc).lower():
+            logger.debug("Skipping non-Junos SSH peer %s:%d: %s", host, port, exc)
+            return None, "non_junos"
         logger.debug("Discovery connect failed for %s:%d: %s", host, port, exc)
-        return None
+        return None, "unreachable"
+    except (OSError, NetmikoBaseException, SSHException, EOFError) as exc:
+        logger.debug("Discovery connect failed for %s:%d: %s", host, port, exc)
+        return None, "unreachable"
 
     ver_txt = ""
     try:
         ver_json = transport.run_command("show version | display json")
         if not ver_json.strip().startswith("{"):
             ver_txt = transport.run_command("show version")
+            if "junos" not in (ver_json + "\n" + ver_txt).lower():
+                logger.debug("Skipping non-Junos SSH host %s:%d", host, port)
+                return None, "non_junos"
         hw_json = transport.run_command("show chassis hardware | display json")
         stor_json = transport.run_command("show system storage | display json")
         lldp_json = transport.run_command("show lldp neighbors | display json")
         stp_json = transport.run_command("show spanning-tree interface | display json")
     except (OSError, RuntimeError, ValueError, NetmikoBaseException, SSHException, EOFError) as exc:
         logger.warning("Discovery command failed on %s: %s", host, exc)
-        return None
+        return None, "unreachable"
     finally:
         transport.disconnect()
 
@@ -347,26 +368,41 @@ def _probe_single_switch(
     neighbors = _parse_lldp_json(lldp_json, stp_json)
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    return SwitchRecord(
-        site=resolved_site,
-        hostname=hostname,
-        management_ip=host,
-        model=model,
-        serial_number=serial,
-        current_version=version,
-        role=(
-            "Core"
-            if ("4600" in model.lower() or "4650" in model.lower() or "qfx" in model.lower())
-            else "Access"
+    return (
+        SwitchRecord(
+            site=resolved_site,
+            hostname=hostname,
+            management_ip=host,
+            model=model,
+            serial_number=serial,
+            current_version=version,
+            role=(
+                "Core"
+                if ("4600" in model.lower() or "4650" in model.lower() or "qfx" in model.lower())
+                else "Access"
+            ),
+            management_method="SSH",
+            kernel_arch=arch,
+            free_storage_mb=free_mb,
+            tmpfs_free_mb=tmpfs_mb,
+            state=SwitchState.READY,
+            last_updated=now_iso,
+            expected_neighbors=neighbors,
         ),
-        management_method="SSH",
-        kernel_arch=arch,
-        free_storage_mb=free_mb,
-        tmpfs_free_mb=tmpfs_mb,
-        state=SwitchState.READY,
-        last_updated=now_iso,
-        expected_neighbors=neighbors,
+        "junos",
     )
+
+
+def _probe_single_switch(
+    host: str,
+    credentials: list[CredentialSet],
+    site_name: str,
+    *,
+    port: int = 22,
+) -> SwitchRecord | None:
+    """Probe one SSH host and return a SwitchRecord if it is a reachable Junos device."""
+    rec, _ = _probe_single_switch_detailed(host, credentials, site_name, port=port)
+    return rec
 
 
 def discover_live_targets(
@@ -379,35 +415,59 @@ def discover_live_targets(
     *,
     ssh_port: int = 22,
     tcp_timeout: float = 3.0,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> list[SwitchRecord]:
     """Probe target IPs/CIDRs over SSH, build topology graph, and persist manifest."""
     _, policies, exclusions = load_release_catalog(approved_releases_path)
 
+    def _report(msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(msg)
+
     reachable: list[str] = []
     if targets:
+        _report(f"Crawling {len(targets)} target(s) for SSH on port {ssh_port}...")
+        scanned = 0
+        heartbeat_every = min(64, max(32, len(targets) // 4)) if len(targets) > 32 else 0
         with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(targets)))) as pool:
             futs = {pool.submit(_tcp_ssh_open, h, ssh_port, tcp_timeout): h for h in targets}
             for fut in as_completed(futs):
+                scanned += 1
                 try:
                     if fut.result():
                         reachable.append(futs[fut])
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("TCP probe error for %s: %s", futs[fut], exc)
+                if heartbeat_every and scanned < len(targets) and scanned % heartbeat_every == 0:
+                    _report(
+                        f"Crawled {scanned}/{len(targets)} target(s) "
+                        f"({len(reachable)} SSH open so far)..."
+                    )
 
     records: list[SwitchRecord] = []
     if reachable:
+        _report(
+            f"Found {len(reachable)} host(s) with SSH open — probing for Juniper Junos switches..."
+        )
+        probed = 0
+        auth_failed_hosts: list[str] = []
+        non_junos = 0
+        unreachable = 0
         with ThreadPoolExecutor(max_workers=min(8, len(reachable))) as pool:
             futs = {
-                pool.submit(_probe_single_switch, h, credentials, site_name, port=ssh_port): h
+                pool.submit(
+                    _probe_single_switch_detailed, h, credentials, site_name, port=ssh_port
+                ): h
                 for h in sorted(reachable)
             }
             for fut in as_completed(futs):
                 host = futs[fut]
+                probed += 1
                 try:
-                    rec = fut.result()
+                    rec, status = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Discovery worker failed for %s: %s", host, exc)
-                    continue
+                    rec, status = None, "unreachable"
                 if rec is not None:
                     try:
                         refresh_switch_plan(rec, policies, exclusions)
@@ -417,6 +477,41 @@ def discover_live_targets(
                             f"Unparseable running version {rec.current_version!r}: {exc}"
                         )
                     records.append(rec)
+                    if match_platform_policy(rec.model, policies) is None:
+                        _report(
+                            f"Found Juniper device (no switch upgrade policy): "
+                            f"{rec.hostname} ({rec.management_ip}) "
+                            f"— {rec.model} @ {rec.current_version}"
+                        )
+                    else:
+                        _report(
+                            f"Found Junos switch: {rec.hostname} ({rec.management_ip}) "
+                            f"— {rec.model} @ {rec.current_version}"
+                        )
+                elif status == "auth_failed":
+                    auth_failed_hosts.append(host)
+                elif status == "non_junos":
+                    non_junos += 1
+                else:
+                    unreachable += 1
+                if probed == len(reachable) or (len(reachable) > 5 and probed % 5 == 0):
+                    parts = [f"{len(records)} Junos"]
+                    if auth_failed_hosts:
+                        parts.append(f"{len(auth_failed_hosts)} auth failed")
+                    if non_junos:
+                        parts.append(f"{non_junos} non-Junos")
+                    if unreachable:
+                        parts.append(f"{unreachable} timeout/err")
+                    _report(f"Probed {probed}/{len(reachable)} SSH host(s) ({', '.join(parts)})")
+        if auth_failed_hosts:
+            sample = ", ".join(sorted(auth_failed_hosts)[:8])
+            extra = f" (+{len(auth_failed_hosts) - 8} more)" if len(auth_failed_hosts) > 8 else ""
+            _report(
+                f"Auth failed on {len(auth_failed_hosts)} SSH host(s): {sample}{extra} "
+                "— verify username/password or --credentials-file"
+            )
+    elif targets:
+        _report(f"No hosts responded on SSH port {ssh_port}.")
 
     # Disambiguate duplicate hostnames so topology maps never silently collide
     seen_names: set[str] = set()
@@ -430,6 +525,9 @@ def discover_live_targets(
 
     records.sort(key=lambda r: (r.site, r.hostname))
     if records:
+        _report(
+            f"Building topology graph & saving {len(records)} switch(es) to {output_manifest_path}..."
+        )
         build_topology_graph(records)
         save_inventory(records, output_manifest_path)
     elif not output_manifest_path.exists():

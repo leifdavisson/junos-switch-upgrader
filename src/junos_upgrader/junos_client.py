@@ -302,7 +302,37 @@ class NetmikoJunosTransport:
                 raise
 
             try:
-                self._conn.send_command("set cli screen-length 0", read_timeout=15)
+                screen_out = str(
+                    self._conn.send_command("set cli screen-length 0", read_timeout=15)
+                )
+                lower_screen = screen_out.lower()
+                # If a Junos root login landed in FreeBSD csh (`%` prompt), enter `cli` first.
+                if "set: syntax error" in lower_screen:
+                    prompt = ""
+                    if hasattr(self._conn, "find_prompt"):
+                        try:
+                            prompt = str(self._conn.find_prompt()).strip()
+                        except Exception:  # noqa: BLE001
+                            prompt = ""
+                    if prompt.endswith("%"):
+                        self._conn.send_command("cli", expect_string=r">", read_timeout=15)
+                        screen_out = str(
+                            self._conn.send_command("set cli screen-length 0", read_timeout=15)
+                        )
+                        lower_screen = screen_out.lower()
+                if any(
+                    tok in lower_screen
+                    for tok in (
+                        "bad command name",
+                        "command not found",
+                        "invalid input",
+                        "unknown command",
+                        "syntax error",
+                    )
+                ):
+                    raise RuntimeError(
+                        f"Non-Junos SSH peer on {self.host}:{self.port}: {screen_out.strip()[:120]}"
+                    )
                 self._conn.send_command("set cli screen-width 511", read_timeout=15)
             except Exception:
                 self.disconnect()

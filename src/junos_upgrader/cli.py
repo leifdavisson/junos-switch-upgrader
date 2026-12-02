@@ -87,6 +87,12 @@ DEFAULT_RELEASES = Path("manifests/approved-releases.yml")
 DEFAULT_FIRMWARE_DIR = Path("firmware")
 
 
+def _progress_status(msg: str) -> None:
+    """Print a calm, timestamped live progress update to the terminal."""
+    ts = time.strftime("%H:%M:%S")
+    console.print(f"[dim][{ts}][/dim] [cyan]•[/cyan] {rich_escape(msg)}")
+
+
 def resolve_default_releases_path() -> Path:
     """Resolve approved-releases.yml: ./manifests -> repo root -> bundled package data."""
     if DEFAULT_RELEASES.is_file():
@@ -299,6 +305,10 @@ def main(verbose: bool = False, log_file: Path | None = None) -> None:
             handlers=handlers,
             force=True,
         )
+        # Prevent third-party SSH libraries from flooding --verbose with per-tick read_channel spam
+        logging.getLogger("netmiko").setLevel(logging.WARNING)
+        logging.getLogger("paramiko").setLevel(logging.WARNING)
+        logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
 
 
 @main.command("init-repo")
@@ -385,6 +395,7 @@ def discover_cmd(
         site_name=site or "",
         ssh_port=ssh_port,
         tcp_timeout=tcp_timeout,
+        progress_cb=_progress_status,
     )
     if not records:
         raise click.ClickException(
@@ -1110,6 +1121,9 @@ def precheck_cmd(
 
         checked += 1
         local_pkg = resolve_local_firmware_file(firmware_dir, policy, hops[0])
+        _progress_status(
+            f"[{sw.hostname}] Connecting SSH ({sw.management_ip}) & running pre-checks..."
+        )
         transport = factory(sw)
         try:
             transport.connect()
@@ -1431,6 +1445,7 @@ def stage_cmd(
         allow_unverified_checksums=allow_unverified_checksums,
         allow_aaa_only_ssh=allow_aaa_only_ssh,
         state_lock=state_lock,
+        progress_cb=_progress_status,
     )
 
     def _snapshot_topology() -> dict[str, Any]:
@@ -1686,6 +1701,7 @@ def upgrade_cmd(
         allow_aaa_only_ssh=allow_aaa_only_ssh,
         state_lock=state_lock,
         dry_run=dry_run,
+        progress_cb=_progress_status,
     )
 
     def _snapshot_topology() -> dict[str, Any]:
