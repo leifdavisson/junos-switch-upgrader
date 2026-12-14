@@ -23,7 +23,7 @@ All production code lives under `src/junos_upgrader/`:
 | `models.py` | Dataclasses (`SwitchRecord`, `SwitchState`, `PlatformPolicy`, `HopSpec`, `CheckResult`) & safe path segment validation |
 | `web_ui.py` | Optional local status dashboard |
 
-Tests live under `tests/` (`test_orchestrator.py`, `test_bug_regressions.py`, `test_core_fixes.py`, `test_device_and_transfer.py`, `test_opsec_hygiene.py`, `test_packages_and_fetcher.py`, `test_planner_and_inventory.py`, `test_topology_and_triage.py`, `test_improvements.py`).
+Tests live under `tests/` (`test_orchestrator.py`, `test_bug_regressions.py`, `test_core_fixes.py`, `test_device_and_transfer.py`, `test_opsec_hygiene.py`, `test_packages_and_fetcher.py`, `test_planner_and_inventory.py`, `test_topology_and_triage.py`, `test_improvements.py`, `test_live_lab.py`). Lab topologies live under `lab/` (`lab/vjunos-smoke.clab.yml`, `lab/vqfx18-smoke.clab.yml`).
 
 ## 3. Environment Setup & Verification Commands
 Install editable package with dev dependencies:
@@ -64,3 +64,24 @@ This tool operates on live production network switches. **Never violate these in
 * Keep PRs tightly scoped to one issue or hardening target.
 * Do not reformat unrelated files or touch `deliverables/`, `firmware/`, or `credentials.json`.
 * Include exact `pytest` and `ruff check` results in the PR description.
+
+## 7. Active Rollout Goals, Model Routing & Stop Conditions
+When preparing for a production rollout using Containerlab (`vJunos-switch` and local `lab/junos-sim/`), route work by complexity and enforce explicit stop conditions:
+
+### Jobs & Model / Effort Routing
+1. **Real Junos OS (`vJunos-switch`) Verification & Config Compatibility** *(Pro / High–XHigh)*
+   - Run `pytest -m live_lab -v` against healthy `vJunos-switch` Containerlab nodes (`lab/vjunos-smoke.clab.yml`).
+   - Non-destructively test `commit check` (always `rollback 0`, never `commit`) of sanitized production EX config stanzas on real Junos `mgd` (e.g., `native-vlan-id` + `vlan members all` ELS overlap, `system ntp boot-server`, `authentication-order` + local fallback super-user).
+   - Fix any real-Junos Netmiko/CLI/JSON parsing issues discovered and add offline unit regression tests.
+2. **Multi-Tier Edge-First CLI E2E Validation (`lab/junos-sim/`)** *(Medium / Medium)*
+   - Validate 3-tier topologies (Core -> Intermediate -> Edge) alongside parallel disjoint edge leaves using the real `junos-upgrader` CLI (`discover`, `precheck --fix`, `stage`, `upgrade`, `reset-state`, `status`).
+   - Verify edge-first wave ordering, `ANCESTOR_HOLD` isolation on leaf failure, and zero unexpected config drift.
+3. **Codebase Hardening & Coverage Expansion** *(Medium–High / Medium)*
+   - Enforce path-segment validation (`firmware_fetcher.py`, `inventory.py`) and maintain `>=85%` coverage on `junos_client.py`, `orchestrator.py`, and `cli.py`.
+4. **Pre-Flight Readiness & Shopping List** *(Flash / Low)*
+   - Run `junos-upgrader firmware shopping-list`, `pytest -q --cov=junos_upgrader --cov-report=term-missing`, and `ruff check src tests`.
+
+### Stop Conditions
+1. **Success Stop:** `pytest -m live_lab -v` passes (or `vJunos` config findings are documented/fixed), local `junos-sim` CLI E2E passes 100%, `pytest -q` passes 100% with `junos_client.py`/`orchestrator.py`/`cli.py` `>=85%` coverage, and `ruff check` exits 0.
+2. **Failure / Escalation Stop:** Stop immediately if any `vJunos` container fails to boot healthy within 10 minutes or any change would violate Section 4 (Non-Negotiable Safety Invariants).
+3. **Hard Hardware Boundary:** Once the above pass, stop simulator tuning. Do **not** attempt to simulate EX3400 ARM-32 `request system software add`, eMMC `/var/tmp` flash wear, or physical PoE controller firmware bounces — validate those on physical EX3400 hardware.

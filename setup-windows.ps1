@@ -30,7 +30,8 @@ param(
     [switch]$FirewallRule,       # optional, requires -Fix + admin: allow inbound TCP for unified HTTP firmware server
     [ValidateRange(1, 65535)]
     [int]$HttpPort = 8080,
-    [string]$FirewallRemoteAddress = 'LocalSubnet'
+    [string]$FirewallRemoteAddress = 'LocalSubnet',
+    [switch]$FirewallAllowPublic
 )
 
 $ErrorActionPreference = 'Continue'
@@ -417,32 +418,70 @@ foreach ($sub in 'deliverables', 'firmware', 'manifests') {
 
 # --- Windows Firewall (inbound HTTP firmware server) -----------------------
 $fwRuleName = "Junos-Switch-Upgrader HTTP ($HttpPort)"
+$fwProgram = $vpy
+if (Test-Path -LiteralPath $vpy) {
+    $resolvedBasePy = (& $vpy -c "import sys; print(getattr(sys, '_base_executable', sys.executable))" 2>$null)
+    if ($resolvedBasePy -and (Test-Path -LiteralPath $resolvedBasePy.Trim())) {
+        $fwProgram = $resolvedBasePy.Trim()
+    }
+}
 try {
     $existingRule = Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue
-    if ($existingRule) {
+    $staleShimRule = $false
+    if ($existingRule -and ($fwProgram -ne $vpy)) {
+        $appFilter = $existingRule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+        if ($appFilter -and $appFilter.Program -eq $vpy) {
+            $staleShimRule = $true
+        }
+    }
+    if ($existingRule -and -not $staleShimRule) {
         Ok "Firewall rule present: $fwRuleName"
     } else {
-        Info "No inbound firewall rule for TCP $HttpPort (needed if switches pull HTTP firmware from this laptop; SCP fallback works without it)."
+        if ($staleShimRule) {
+            Info "Firewall rule '$fwRuleName' points to .venv shim ($vpy) instead of base Python ($fwProgram)."
+        } else {
+            Info "No inbound firewall rule for TCP $HttpPort (needed if switches pull HTTP firmware from this laptop; SCP fallback works without it)."
+        }
         if ($FirewallRule) {
             if (-not $Fix) {
                 Info "Skipping firewall rule in ASSESS ONLY mode; re-run elevated with -Fix -FirewallRule to apply."
             } else {
                 try {
+                    $fwProfiles = @('Private', 'Domain')
+                    $publicNics = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' })
+                    if ($FirewallAllowPublic) {
+                        $fwProfiles += 'Public'
+                    } elseif ($publicNics.Count -gt 0 -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+                        $ansPub = Read-Host "Public network profile detected ($($publicNics[0].Name)). Include Public profile in firewall rule? [y/N]"
+                        if ($ansPub -match '^(y|yes)$') { $fwProfiles += 'Public' }
+                    } elseif ($publicNics.Count -gt 0) {
+                        Info "Public network profile detected; pass -FirewallAllowPublic if switches connect over that NIC."
+                    }
+
+                    $resolvedRemote = $FirewallRemoteAddress
+                    if (-not $PSBoundParameters.ContainsKey('FirewallRemoteAddress') -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+                        $ansNet = Read-Host "Switch subnet for TCP $HttpPort (Enter for '$FirewallRemoteAddress', or type CIDR like 192.0.2.0/24 or Any)"
+                        if (-not [string]::IsNullOrWhiteSpace($ansNet)) { $resolvedRemote = $ansNet.Trim() }
+                    }
+
+                    if ($staleShimRule) {
+                        Remove-NetFirewallRule -DisplayName $fwRuleName -ErrorAction Stop
+                    }
                     $fwParams = @{
                         DisplayName   = $fwRuleName
                         Direction     = 'Inbound'
                         Protocol      = 'TCP'
                         LocalPort     = $HttpPort
-                        RemoteAddress = $FirewallRemoteAddress
+                        RemoteAddress = $resolvedRemote
                         Action        = 'Allow'
-                        Profile       = @('Private', 'Domain')
+                        Profile       = $fwProfiles
                         ErrorAction   = 'Stop'
                     }
-                    if (Test-Path -LiteralPath $vpy) {
-                        $fwParams['Program'] = $vpy
+                    if (Test-Path -LiteralPath $fwProgram) {
+                        $fwParams['Program'] = $fwProgram
                     }
                     New-NetFirewallRule @fwParams | Out-Null
-                    Fixd "Added scoped inbound firewall rule for TCP $HttpPort (RemoteAddress=$FirewallRemoteAddress)."
+                    Fixd "Added scoped inbound firewall rule for TCP $HttpPort (Program=$fwProgram, RemoteAddress=$resolvedRemote, Profile=$($fwProfiles -join ','))."
                 } catch {
                     Bad "Could not add firewall rule for TCP $HttpPort (run PowerShell as Administrator)."
                 }

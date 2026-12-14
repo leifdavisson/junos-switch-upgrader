@@ -14,7 +14,9 @@ venv/
 
 # Site-proprietary & operator-proprietary working data
 deliverables/*
+deliverables (*)/
 !deliverables/.gitkeep
+lab/*-sim/
 firmware/*
 !firmware/.gitkeep
 credentials.json

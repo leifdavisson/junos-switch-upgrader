@@ -1146,7 +1146,7 @@ def test_setup_windows_ps1_security_and_reliability_contracts() -> None:
     assert "DoNotExpandEnvironmentNames" in ps1
     assert "ExpandString" in ps1
     assert "if (-not $Fix)" in ps1
-    assert "$fwParams['Program'] = $vpy" in ps1
+    assert "$fwParams['Program'] = $fwProgram" in ps1
     assert "exit 1" in ps1
     # Ensure broken wildcard '$env:ProgramFiles\Python*' was removed
     assert "$env:ProgramFiles\\Python*" not in ps1

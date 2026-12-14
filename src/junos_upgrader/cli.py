@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -82,6 +83,78 @@ from junos_upgrader.web_ui import (
 )
 
 console = Console()
+
+
+def _configure_utf8_console() -> None:
+    """Ensure UTF-8 stdout/stderr on Windows legacy cp1252 consoles so Rich output never crashes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            with contextlib.suppress(OSError, ValueError):
+                reconfig(encoding="utf-8", errors="replace")
+
+
+@contextlib.contextmanager
+def _prevent_windows_sleep() -> Any:
+    """Prevent Windows idle sleep/standby during long firmware staging or reboot waits."""
+    if sys.platform != "win32":
+        yield
+        return
+    es_continuous = 0x80000000
+    es_system_required = 0x00000001
+    ctypes_mod = None
+    try:
+        import ctypes
+
+        ctypes_mod = ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(es_continuous | es_system_required)
+    except (ImportError, AttributeError, OSError):
+        ctypes_mod = None
+    try:
+        yield
+    finally:
+        if ctypes_mod is not None:
+            with contextlib.suppress(AttributeError, OSError):
+                ctypes_mod.windll.kernel32.SetThreadExecutionState(es_continuous)
+
+
+def _warn_multihop_readiness(
+    targets: list[SwitchRecord],
+    policies: list[PlatformPolicy],
+    firmware_dir: Path,
+    max_hops: int | None,
+    *,
+    allow_unverified_checksums: bool,
+) -> None:
+    """Warn upfront if later planned hops are missing local .tgz files or real checksums."""
+    gaps: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for sw in targets:
+        pol = match_platform_policy(sw.model, policies)
+        if not pol:
+            continue
+        hops = compute_remaining_hops(sw.current_version, pol)
+        if max_hops is not None:
+            hops = hops[:max_hops]
+        for hop in hops:
+            key = (pol.family_dir, hop.target_version)
+            if key in seen:
+                continue
+            seen.add(key)
+            chk = hop.checksum.strip().lower()
+            if (not chk or "replace" in chk) and not allow_unverified_checksums:
+                gaps.append(f"{pol.family_dir} {hop.target_version}: placeholder/missing checksum")
+            if resolve_local_firmware_file(firmware_dir, pol, hop) is None:
+                gaps.append(f"{pol.family_dir} {hop.target_version}: missing {hop.package_filename}")
+    if gaps:
+        console.print(
+            "[bold yellow]PRE-FLIGHT READINESS WARNING:[/bold yellow] "
+            "Some planned hops are missing local packages or verified checksums:"
+        )
+        for g in gaps[:12]:
+            console.print(f"  [yellow]•[/yellow] {rich_escape(g)}")
+        if len(gaps) > 12:
+            console.print(f"  [yellow]... and {len(gaps) - 12} more[/yellow]")
 DEFAULT_MANIFEST = Path("deliverables/site-inventory.json")
 DEFAULT_RELEASES = Path("manifests/approved-releases.yml")
 DEFAULT_FIRMWARE_DIR = Path("firmware")
@@ -125,11 +198,34 @@ def _resolve_releases_arg(releases: Path | None) -> Path:
     return resolved
 
 
+def _resolve_default_path(path: Path, default_rel: Path) -> Path:
+    """Resolve a default workspace path: ./<rel> -> $JUNOS_UPGRADER_HOME/<rel> -> repo root/<rel>."""
+    if path != default_rel or path.exists():
+        return path
+    env_home = os.environ.get("JUNOS_UPGRADER_HOME", "").strip()
+    if env_home:
+        candidate = Path(env_home) / default_rel
+        if candidate.exists():
+            return candidate
+    repo_candidate = Path(__file__).resolve().parents[2] / default_rel
+    if repo_candidate.exists():
+        return repo_candidate
+    return path
+
+
+def _manifest_callback(
+    _ctx: click.Context, _param: click.Parameter, value: Path
+) -> Path:
+    """Resolve DEFAULT_MANIFEST once so reads and writes always target the same file."""
+    return _resolve_default_path(value, DEFAULT_MANIFEST)
+
+
 def _load_inventory_or_exit(manifest: Path) -> list[SwitchRecord]:
+    resolved = _resolve_default_path(manifest, DEFAULT_MANIFEST)
     try:
-        return load_inventory(manifest)
+        return load_inventory(resolved)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise click.ClickException(f"Failed to load manifest {manifest}: {exc}") from exc
+        raise click.ClickException(f"Failed to load manifest {resolved}: {exc}") from exc
 
 
 def _resolve_password(password: str | None, password_stdin: bool) -> str | None:
@@ -291,6 +387,7 @@ def _warn_if_bleeding_edge(
 )
 def main(verbose: bool = False, log_file: Path | None = None) -> None:
     """Site-generic, topology-aware Juniper EX/QFX firmware upgrade orchestrator."""
+    _configure_utf8_console()
     if verbose or log_file is not None:
         level = logging.DEBUG if verbose else logging.INFO
         handlers: list[logging.Handler] = []
@@ -440,8 +537,9 @@ def init_from_crawler_cmd(deliverable_dir: Path, releases: Path | None, output: 
 @main.command("topology")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option("--batch-size", type=click.IntRange(min=1), default=1, show_default=True)
 @click.option("--include-cores", is_flag=True)
@@ -552,8 +650,9 @@ def firmware_group() -> None:
 @firmware_group.command("shopping-list")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -641,8 +740,9 @@ def pull_cmd(urls: tuple[str, ...], firmware_dir: Path, releases: Path | None) -
 @firmware_group.command("login")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -737,8 +837,9 @@ def create_latest_cmd(
 @main.command("status")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option("--site", default=None)
 @click.option("--model", default=None)
@@ -779,8 +880,9 @@ def status_cmd(manifest: Path, site: str | None, model: str | None) -> None:
 @main.command("reset-state")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -850,8 +952,9 @@ def reset_state_cmd(
 @main.command("plan")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -912,8 +1015,9 @@ def plan_cmd(
 @main.command("precheck")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -1284,8 +1388,9 @@ def precheck_cmd(
 @main.command("stage")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -1482,9 +1587,10 @@ def stage_cmd(
                 f"[cyan]Unified HTTP+SCP firmware server & live topology UI at "
                 f"http://{rich_escape(bind_host)}:{srv.port}/[/cyan]"
             )
-        processed, ok = run_upgrade_batches(
-            all_switches, targets, policies, exclusions, factory, opts, server=srv, graph=graph
-        )
+        with _prevent_windows_sleep():
+            processed, ok = run_upgrade_batches(
+                all_switches, targets, policies, exclusions, factory, opts, server=srv, graph=graph
+            )
     save_inventory(all_switches, manifest)
 
     if not processed and targets:
@@ -1514,8 +1620,9 @@ def stage_cmd(
 @main.command("upgrade")
 @click.option(
     "--manifest",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     default=DEFAULT_MANIFEST,
+    callback=_manifest_callback,
 )
 @click.option(
     "--releases",
@@ -1715,6 +1822,15 @@ def upgrade_cmd(
         if (need_http and restrict_firmware_clients)
         else None
     )
+    if not dry_run:
+        _warn_multihop_readiness(
+            targets,
+            policies,
+            firmware_dir,
+            max_hops,
+            allow_unverified_checksums=allow_unverified_checksums,
+        )
+
     with contextlib.ExitStack() as stack:
         srv: UnifiedFirmwareServer | None = None
         if need_http:
@@ -1738,16 +1854,17 @@ def upgrade_cmd(
                 f"[cyan]Unified HTTP+SCP firmware server & live topology UI at "
                 f"http://{rich_escape(bind_host)}:{srv.port}/[/cyan]"
             )
-        processed, wave_ok = run_upgrade_batches(
-            all_switches,
-            targets,
-            policies,
-            exclusions,
-            factory,
-            opts,
-            server=srv,
-            graph=graph,
-        )
+        with _prevent_windows_sleep():
+            processed, wave_ok = run_upgrade_batches(
+                all_switches,
+                targets,
+                policies,
+                exclusions,
+                factory,
+                opts,
+                server=srv,
+                graph=graph,
+            )
     if not dry_run:
         save_inventory(all_switches, manifest)
 
