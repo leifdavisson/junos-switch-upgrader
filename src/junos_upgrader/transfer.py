@@ -267,7 +267,11 @@ class _UnifiedHandler(SimpleHTTPRequestHandler):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(stat.st_size))
                 self.end_headers()
-                shutil.copyfileobj(fh, self.wfile)
+                try:
+                    shutil.copyfileobj(fh, self.wfile)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    # Client disconnected mid-stream after HTTP 200 headers were already sent.
+                    return
         except OSError:
             self.send_error(HTTPStatus.NOT_FOUND, "Firmware file not found")
 
@@ -498,7 +502,16 @@ def stage_or_stream_package(
     )
 
     local_url = ""
-    if local_file is not None and server is not None:
+    if chosen == "external-http":
+        if not has_external:
+            raise ValueError(
+                "transfer_mode='external-http' requires a non-placeholder firmware_server_base_url."
+            )
+        q_family = quote(policy.family_dir, safe="")
+        q_train = quote(hop.train, safe="")
+        q_pkg = quote(safe_filename, safe="")
+        local_url = f"{external_base_url.strip().rstrip('/')}/juniper/{q_family}/{q_train}/{q_pkg}"
+    elif local_file is not None and server is not None:
         rel_path = local_file.resolve().relative_to(firmware_dir.resolve()).as_posix()
         local_url = server.build_http_url(switch.management_ip, rel_path)
     elif has_external:

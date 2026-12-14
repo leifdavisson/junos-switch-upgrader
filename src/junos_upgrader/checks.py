@@ -199,10 +199,14 @@ def _as_list(val: Any) -> list[Any]:
 def _extract_json_section(data: dict[str, Any], section: str) -> dict[str, Any]:
     if "multi-routing-engine-results" in data:
         results = _as_list(data.get("multi-routing-engine-results"))
-        if results and isinstance(results[0], dict):
-            items = _as_list(results[0].get("multi-routing-engine-item"))
-            if items and isinstance(items[0], dict):
-                secs = _as_list(items[0].get(section))
+        for res in results:
+            if not isinstance(res, dict):
+                continue
+            items = _as_list(res.get("multi-routing-engine-item"))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                secs = _as_list(item.get(section))
                 if secs and isinstance(secs[0], dict):
                     return secs[0]
         return {}
@@ -705,25 +709,33 @@ def evaluate_hardware_and_fs_triage(
     )
     chas_hw_alarm = chas_non_var_alarm and bool(_HW_ALARM_RE.search(chas_alarms))
     # Empty redundant PSU/module slots report "Absent" even on healthy switches with unrelated alarms
-    hw_fault = any(
-        bad in env_out.lower() for bad in ("failed", "over temp", "defect", "offline")
-    ) or ("absent" in env_out.lower() and chas_hw_alarm)
-    only_var_usage_alarm = (
-        alarm_bad
-        and not chas_non_var_alarm
-        and not hw_fault
-        and "1 alarms currently active" in sys_alarms
-        and "/var partition usage is high" in sys_alarms
+    env_lower = env_out.lower()
+    env_unreadable = not env_out.strip() or env_lower.lstrip().startswith("error:")
+    hw_fault = (
+        env_unreadable
+        or any(bad in env_lower for bad in ("failed", "over temp", "defect", "offline"))
+        or ("absent" in env_lower and chas_hw_alarm)
+    )
+    sys_alarm_match = re.search(r"(\d+)\s+alarms?\s+currently\s+active", sys_alarms, re.IGNORECASE)
+    sys_alarm_count = int(sys_alarm_match.group(1)) if sys_alarm_match else 0
+    sys_alarms_lower = sys_alarms.lower()
+    var_usage_count = (
+        sys_alarms_lower.count("/var partition usage is high")
+        if "/var partition usage is high" in sys_alarms_lower
         and (free_mb is not None and free_mb >= policy.min_free_storage_mb)
+        else 0
     )
-    only_rescue_unset_alarm = (
+    rescue_unset_count = sys_alarms_lower.count("rescue configuration is not set")
+    benign_sys_count = var_usage_count + rescue_unset_count
+    benign_minor_alarm = (
         alarm_bad
         and not chas_non_var_alarm
         and not hw_fault
-        and "1 alarms currently active" in sys_alarms
-        and "rescue configuration is not set" in sys_alarms.lower()
+        and sys_alarm_count > 0
+        and benign_sys_count == sys_alarm_count
     )
-    benign_minor_alarm = only_var_usage_alarm or only_rescue_unset_alarm
+    only_var_usage_alarm = benign_minor_alarm and var_usage_count > 0 and rescue_unset_count == 0
+    only_rescue_unset_alarm = benign_minor_alarm and rescue_unset_count > 0 and var_usage_count == 0
     checks.append(
         CheckResult(
             name="chassis_health",
@@ -743,7 +755,11 @@ def evaluate_hardware_and_fs_triage(
                     else (
                         "Minor system alarm active (Rescue configuration is not set) — will be saved during backup."
                         if only_rescue_unset_alarm
-                        else f"Hardware/alarm fault: env_fault={hw_fault}, sys={sys_alarms.strip()!r}, chas={chas_alarms.strip()!r}"
+                        else (
+                            "Minor system alarms active (/var usage & rescue not set) — will be handled automatically."
+                            if benign_minor_alarm
+                            else f"Hardware/alarm fault: env_fault={hw_fault}, sys={sys_alarms.strip()!r}, chas={chas_alarms.strip()!r}"
+                        )
                     )
                 )
             ),
@@ -1413,7 +1429,7 @@ def run_prechecks(
     live_ver, live_model = _extract_version_and_model(ver_json, ver_txt)
     model_ok = bool(live_model) and live_model.lower() == switch.model.strip().lower()
     serial_ok = not switch.serial_number or bool(
-        re.search(rf"\b{re.escape(switch.serial_number.strip())}\b", hw_out)
+        re.search(rf"\b{re.escape(switch.serial_number.strip())}\b", hw_out, re.IGNORECASE)
     )
     version_ok = bool(live_ver) and live_ver.lower() == switch.current_version.strip().lower()
 

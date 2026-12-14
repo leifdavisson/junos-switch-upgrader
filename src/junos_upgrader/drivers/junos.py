@@ -217,12 +217,17 @@ class JunosSwitchDriver:
 
         try:
             clean_remote = validate_cli_target(remote_path, "remote_path")
-            if not clean_remote.startswith(("/var/tmp/", "/tmp/")) or ".." in clean_remote:  # nosec B108
+            posix = PurePosixPath(clean_remote)
+            if (
+                posix.parent.as_posix() not in ("/tmp", "/var/tmp")  # nosec B108
+                or clean_remote != f"{posix.parent.as_posix()}/{posix.name}"
+                or ".." in clean_remote
+            ):
                 return (
                     False,
                     f"Remote path must be a direct file under /var/tmp/ or /tmp/: {remote_path!r}",
                 )
-            validate_package_filename(Path(clean_remote).name)
+            validate_package_filename(posix.name)
         except ValueError as exc:
             return False, str(exc)
 

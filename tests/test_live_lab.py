@@ -57,12 +57,16 @@ def test_live_ssh_connect_and_version() -> None:
         transport.disconnect()
 
 
-def test_live_discover_and_topology() -> None:
+def test_live_discover_and_topology(tmp_path: Path) -> None:
     """Verify live discovery parses SwitchRecords and builds a valid LLDP topology graph."""
+    from junos_upgrader.cli import resolve_default_releases_path
+
     hosts = _lab_hosts()
     records = discover_live_targets(
         targets=hosts,
         credentials=_lab_credentials(),
+        approved_releases_path=resolve_default_releases_path(),
+        output_manifest_path=tmp_path / "lab-inventory.json",
         site_name="LAB",
         tcp_timeout=5.0,
     )
@@ -76,9 +80,17 @@ def test_live_discover_and_topology() -> None:
 
 def test_live_baseline_and_backup_recovery(tmp_path: Path) -> None:
     """Verify baseline collection, local backup, recovery sheet, and rescue config save."""
+    from junos_upgrader.cli import resolve_default_releases_path
+
     host = _lab_hosts()[0]
     creds = _lab_credentials()
-    records = discover_live_targets(targets=[host], credentials=creds, site_name="LAB")
+    records = discover_live_targets(
+        targets=[host],
+        credentials=creds,
+        approved_releases_path=resolve_default_releases_path(),
+        output_manifest_path=tmp_path / "lab-inventory.json",
+        site_name="LAB",
+    )
     assert records
     sw = records[0]
 

@@ -157,7 +157,7 @@ def detect_local_runner_origin(sample_target_ip: str = "192.0.2.1") -> RunnerOri
     return RunnerOrigin(
         hostname=hostname,
         outbound_ip=outbound_ip,
-        outbound_iface=outbound_iface or "eth0",
+        outbound_iface=outbound_iface or "unknown",
         gateway_ip=gateway_ip or "",
     )
 

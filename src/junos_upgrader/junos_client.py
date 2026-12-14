@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import socket
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -265,10 +266,11 @@ class NetmikoJunosTransport:
                     self._conn = ConnectHandler(**params)
                 except NetmikoAuthenticationException as auth_exc:
                     # If an explicit key_file is passphrase-protected on disk, retry via ssh-agent
+                    # (Windows OpenSSH Agent / Pageant uses a named pipe, not SSH_AUTH_SOCK)
                     if (
                         "key_file" in params
                         and "private key file is encrypted" in str(auth_exc).lower()
-                        and os.environ.get("SSH_AUTH_SOCK")
+                        and (os.environ.get("SSH_AUTH_SOCK") or sys.platform == "win32")
                     ):
                         agent_params = {
                             k: v for k, v in params.items() if k not in ("key_file", "use_keys")
@@ -368,7 +370,7 @@ class NetmikoJunosTransport:
         """Execute a Junos command that may prompt `[yes,no]` and confirm with `yes`."""
         if self._conn is None:
             raise RuntimeError("Transport is not connected")
-        from netmiko import NetmikoTimeoutException
+        from netmiko import NetmikoBaseException, NetmikoTimeoutException, ReadTimeout
         from paramiko import SSHException
 
         out = str(
@@ -381,18 +383,30 @@ class NetmikoJunosTransport:
             )
         )
         if _INTERACTIVE_CONFIRM_RE.search(out):
+            post_yes_expect = (
+                r"(?:[>#]\s*$|Shutdown NOW!|System going down)"
+                if allow_disconnect
+                else _CLI_PROMPT_RE
+            )
             try:
                 out += str(
                     self._conn.send_command(
                         "yes",
-                        expect_string=_CLI_PROMPT_RE,
+                        expect_string=post_yes_expect,
                         strip_prompt=False,
                         strip_command=False,
                         read_timeout=read_timeout,
                         cmd_verify=False,
                     )
                 )
-            except (OSError, EOFError, NetmikoTimeoutException, SSHException):
+            except (
+                OSError,
+                EOFError,
+                NetmikoTimeoutException,
+                NetmikoBaseException,
+                ReadTimeout,
+                SSHException,
+            ):
                 if not allow_disconnect:
                     raise
                 return out
@@ -497,7 +511,10 @@ class NetmikoJunosTransport:
                 self._conn.exit_config_mode()
             except Exception:  # noqa: BLE001
                 pass
-            return False, f"Failed configuring fallback user '{clean_user}': {exc}"
+            err_text = str(exc)
+            if password:
+                err_text = err_text.replace(password, "<redacted>")
+            return False, f"Failed configuring fallback user '{clean_user}': {err_text}"
 
     def is_reachable(self, timeout: float = 3.0) -> bool:
         try:

@@ -23,6 +23,7 @@ from junos_upgrader.models import (
     NeighborExpectation,
     SwitchRecord,
     SwitchState,
+    ensure_within_directory,
     sanitize_path_segment,
     validate_safe_path_segment,
 )
@@ -763,14 +764,17 @@ def scaffold_firmware_repo(repo_root: Path, releases_path: Path | None = None) -
     if releases_path is not None and releases_path.exists():
         _, policies, _ = load_release_catalog(releases_path)
         for pol in policies:
+            safe_vendor = validate_safe_path_segment(pol.vendor, "vendor")
+            safe_family = validate_safe_path_segment(pol.family_dir, "family_dir")
             for hop in pol.hops:
-                rel = f"firmware/{pol.vendor}/{pol.family_dir}/{hop.train}"
+                safe_train = validate_safe_path_segment(hop.train, "train")
+                rel = f"firmware/{safe_vendor}/{safe_family}/{safe_train}"
                 if rel not in dirs:
                     dirs.append(rel)
 
     created: list[Path] = []
     for rel in dirs:
-        target = repo_root / rel
+        target = ensure_within_directory(repo_root, repo_root / rel)
         target.mkdir(parents=True, exist_ok=True)
         created.append(target)
     return created

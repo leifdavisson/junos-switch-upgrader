@@ -23,7 +23,14 @@ from typing import Any
 import yaml
 
 from junos_upgrader import __version__
-from junos_upgrader.models import HopSpec, PlatformPolicy, SwitchRecord, SwitchState
+from junos_upgrader.models import (
+    HopSpec,
+    PlatformPolicy,
+    SwitchRecord,
+    SwitchState,
+    ensure_within_directory,
+    validate_safe_path_segment,
+)
 from junos_upgrader.packages import infer_arch_from_filename, inspect_local_tgz
 from junos_upgrader.planner import (
     compute_remaining_hops,
@@ -446,7 +453,7 @@ def scan_and_ingest_directory(
         p
         for p in scan_dir.rglob("*.tgz")
         if p.is_file()
-        and "contents" not in p.parts
+        and "contents" not in p.relative_to(scan_dir).parts
         and not (skip_fw_dir and p.resolve().is_relative_to(resolved_fw))
     ]
     candidates.sort(key=_candidate_sort_key)
@@ -717,7 +724,9 @@ def generate_bleeding_edge_manifest(
         if not plat_arch or not jtac_final:
             continue
         jtac_key = parse_junos_version_key(jtac_final)
-        family_dir = pat_name.replace("*", "").strip("-").lower()
+        family_dir = validate_safe_path_segment(
+            pat_name.replace("*", "").strip("-").lower(), "model_pattern"
+        )
 
         newer = [
             c
@@ -733,20 +742,32 @@ def generate_bleeding_edge_manifest(
         base_install_options = list(hops[-1].get("install_options", [])) if hops else []
 
         for _, ver, src_path, md5_hex in newer:
+            safe_ver = validate_safe_path_segment(ver, "version")
             new_train = parse_junos_train(ver)
             new_key = parse_junos_version_key(ver)
 
             # Check if an existing hop already occupies this exact train
             same_train_idx = next(
-                (i for i, h in enumerate(hops) if parse_junos_train(str(h["train"])) == new_train),
+                (
+                    i
+                    for i, h in enumerate(hops)
+                    if h.get("train") and parse_junos_train(str(h["train"])) == new_train
+                ),
                 None,
             )
             if same_train_idx is not None:
-                existing_key = parse_junos_version_key(str(hops[same_train_idx]["target_version"]))
+                existing_target = hops[same_train_idx].get("target_version")
+                if not existing_target:
+                    raise ValueError(
+                        f"Malformed base manifest hop for {pat_name}: missing target_version"
+                    )
+                existing_key = parse_junos_version_key(str(existing_target))
                 if new_key <= existing_key:
                     continue
 
-            dest_dir = firmware_dir / "juniper" / family_dir / ver
+            dest_dir = ensure_within_directory(
+                firmware_dir / "juniper", firmware_dir / "juniper" / family_dir / safe_ver
+            )
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest_file = dest_dir / src_path.name
             if src_path.resolve() != dest_file.resolve():

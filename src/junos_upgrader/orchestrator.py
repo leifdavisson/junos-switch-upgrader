@@ -108,14 +108,15 @@ def _wait_for_reboot(
     if wait_down_seconds > 0:
         saw_down = False
         down_deadline = time.monotonic() + wait_down_seconds
+        down_poll = min(poll_interval, 2.0) if poll_interval > 0 else 0.0
         while True:
             if not transport.is_reachable(timeout=2.0):
                 saw_down = True
                 break
             if time.monotonic() >= down_deadline:
                 break
-            if poll_interval > 0:
-                time.sleep(poll_interval)
+            if down_poll > 0:
+                time.sleep(down_poll)
         if not saw_down:
             return False
 
@@ -194,6 +195,21 @@ def upgrade_single_switch(
         if not opts.dry_run and persist_fn is not None:
             persist_fn()
 
+    def _snapshot() -> SwitchRecord:
+        with _locked():
+            return SwitchRecord.from_dict(work_sw.to_dict())
+
+    def _sync_from_snapshot(snap: SwitchRecord) -> None:
+        with _locked():
+            work_sw.current_version = snap.current_version
+            work_sw.kernel_arch = snap.kernel_arch
+            work_sw.free_storage_mb = snap.free_storage_mb
+            work_sw.tmpfs_free_mb = snap.tmpfs_free_mb
+            work_sw.state = snap.state
+            work_sw.last_error = snap.last_error
+            work_sw.staged_package = snap.staged_package
+            work_sw.staged_checksum = snap.staged_checksum
+
     def _report(msg: str) -> None:
         if opts.progress_cb is not None:
             try:
@@ -201,7 +217,9 @@ def upgrade_single_switch(
             except Exception:  # noqa: BLE001
                 pass
 
-    pending_hops = list(compute_remaining_hops(work_sw.current_version, policy))
+    with _locked():
+        initial_version = work_sw.current_version
+    pending_hops = list(compute_remaining_hops(initial_version, policy))
     if not pending_hops:
         with _locked():
             refresh_switch_plan(work_sw, policies, exclusions)
@@ -258,10 +276,11 @@ def upgrade_single_switch(
 
         try:
             _report(f"Running pre-upgrade health & storage checks for {hop.target_version}...")
-            pre_ver = work_sw.current_version
+            pre_snap = _snapshot()
+            pre_ver = pre_snap.current_version
             pre_checks = driver.precheck(
                 transport=transport,
-                switch=work_sw,
+                switch=pre_snap,
                 policy=policy,
                 hop=hop,
                 evidence_dir=ev_dir / "pre",
@@ -274,6 +293,7 @@ def upgrade_single_switch(
                 allow_unverified_checksums=opts.allow_unverified_checksums,
                 allow_aaa_only_ssh=opts.allow_aaa_only_ssh,
             )
+            _sync_from_snapshot(pre_snap)
             failed_pre = [c for c in pre_checks if not c.passed and c.hard_stop]
             hop_specific_checks = frozenset(
                 {
@@ -289,26 +309,26 @@ def upgrade_single_switch(
             # If precheck discovered a different live version (newer OR older) and no
             # device/identity/triage hard-stops failed, re-plan BEFORE failing on stale hop checks!
             if (
-                work_sw.current_version != pre_ver
+                pre_snap.current_version != pre_ver
                 and not device_failed
-                and work_sw.state != SwitchState.REPLACE_RECOMMENDED
+                and pre_snap.state != SwitchState.REPLACE_RECOMMENDED
             ):
                 with _locked():
                     refresh_switch_plan(work_sw, policies, exclusions)
-                remaining_now = compute_remaining_hops(work_sw.current_version, policy)
+                remaining_now = compute_remaining_hops(pre_snap.current_version, policy)
                 if not remaining_now:
                     with _locked():
                         work_sw.last_error = ""
                     _persist()
                     return work_sw
                 if remaining_now[0].target_version != hop.target_version:
-                    if work_sw.current_version in replanned_versions:
+                    if pre_snap.current_version in replanned_versions:
                         with _locked():
                             work_sw.state = SwitchState.FAILED
-                            work_sw.last_error = f"Version re-plan loop detected at live version {work_sw.current_version}."
+                            work_sw.last_error = f"Version re-plan loop detected at live version {pre_snap.current_version}."
                         _persist()
                         return work_sw
-                    replanned_versions.add(work_sw.current_version)
+                    replanned_versions.add(pre_snap.current_version)
                     pending_hops = list(remaining_now)
                     _persist()
                     continue
@@ -327,7 +347,7 @@ def upgrade_single_switch(
             )
             backup_path, _ = driver.backup_and_recovery(
                 transport,
-                work_sw,
+                _snapshot(),
                 policy,
                 cfg_pre_dir,
                 pre_baseline,
@@ -581,13 +601,26 @@ def upgrade_single_switch(
             if failed_post:
                 # Capture post config locally for forensics WITHOUT overwriting rescue config!
                 driver.backup_and_recovery(
-                    transport, work_sw, policy, cfg_post_dir, post_baseline, save_rescue=False
+                    transport, _snapshot(), policy, cfg_post_dir, post_baseline, save_rescue=False
                 )
                 with _locked():
                     work_sw.state = SwitchState.FAILED
                     work_sw.last_error = "; ".join(c.message for c in failed_post)
                 _persist()
                 return work_sw
+
+            post_snap = _snapshot()
+            post_snap.current_version = hop.target_version
+            refresh_switch_plan(post_snap, policies, exclusions)
+
+            # Only save rescue configuration & refresh recovery.txt AFTER postchecks pass;
+            # commit the validated version/plan to work_sw only once backup succeeds.
+            _report(
+                f"Hop {hop.target_version} validated — saving rescue config & recovery sheet..."
+            )
+            driver.backup_and_recovery(
+                transport, post_snap, policy, cfg_post_dir, post_baseline, save_rescue=True
+            )
 
             with _locked():
                 work_sw.current_version = hop.target_version
@@ -605,16 +638,11 @@ def upgrade_single_switch(
                     }
                 )
                 refresh_switch_plan(work_sw, policies, exclusions)
+                should_refresh_snapshot = (
+                    opts.refresh_snapshot and work_sw.state == SwitchState.COMPLETED
+                )
 
-            # Only save rescue configuration & refresh recovery.txt AFTER postchecks pass and version updates
-            _report(
-                f"Hop {hop.target_version} validated — saving rescue config & recovery sheet..."
-            )
-            driver.backup_and_recovery(
-                transport, work_sw, policy, cfg_post_dir, post_baseline, save_rescue=True
-            )
-
-            if opts.refresh_snapshot and work_sw.state == SwitchState.COMPLETED:
+            if should_refresh_snapshot:
                 _report("Refreshing OAM/VMHost recovery snapshot...")
                 try:
                     ok_snap, snap_msg = driver.refresh_recovery_snapshot(transport, policy)
@@ -669,66 +697,70 @@ def run_upgrade_batches(
             save_inventory(all_switches, opts.manifest_path)
 
     for wave in waves:
-        with ThreadPoolExecutor(max_workers=max(1, len(wave))) as pool:
-            futures = {}
-            for sw in wave:
-                with manifest_lock:
-                    if sw.state == SwitchState.ANCESTOR_HOLD:
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, len(wave))) as pool:
+                futures = {}
+                for sw in wave:
+                    with manifest_lock:
+                        if sw.state == SwitchState.ANCESTOR_HOLD:
+                            continue
+                    policy = match_platform_policy(sw.model, policies)
+                    if not policy:
                         continue
-                policy = match_platform_policy(sw.model, policies)
-                if not policy:
-                    continue
-                try:
-                    transport = transport_factory(sw)
-                except Exception as exc:  # noqa: BLE001
-                    wave_ok = False
-                    if opts.dry_run:
-                        failed_copy = SwitchRecord.from_dict(sw.to_dict())
-                        failed_copy.state = SwitchState.FAILED
-                        failed_copy.last_error = f"Transport initialization failed: {exc}"
-                        processed.append(failed_copy)
-                    else:
-                        with manifest_lock:
-                            sw.state = SwitchState.FAILED
-                            sw.last_error = f"Transport initialization failed: {exc}"
-                            mark_ancestor_holds(sw, all_switches, topo)
-                        processed.append(sw)
-                    continue
+                    try:
+                        transport = transport_factory(sw)
+                    except Exception as exc:  # noqa: BLE001
+                        wave_ok = False
+                        if opts.dry_run:
+                            failed_copy = SwitchRecord.from_dict(sw.to_dict())
+                            failed_copy.state = SwitchState.FAILED
+                            failed_copy.last_error = f"Transport initialization failed: {exc}"
+                            processed.append(failed_copy)
+                        else:
+                            with manifest_lock:
+                                sw.state = SwitchState.FAILED
+                                sw.last_error = f"Transport initialization failed: {exc}"
+                                mark_ancestor_holds(sw, all_switches, topo)
+                            processed.append(sw)
+                        continue
 
-                fut = pool.submit(
-                    upgrade_single_switch,
-                    sw,
-                    policy,
-                    exclusions,
-                    policies,
-                    transport,
-                    opts,
-                    server,
-                    _safe_persist,
-                    manifest_lock,
-                )
-                futures[fut] = sw
+                    fut = pool.submit(
+                        upgrade_single_switch,
+                        sw,
+                        policy,
+                        exclusions,
+                        policies,
+                        transport,
+                        opts,
+                        server,
+                        _safe_persist,
+                        manifest_lock,
+                    )
+                    futures[fut] = sw
 
-            for fut in as_completed(futures):
-                sw = futures[fut]
-                try:
-                    updated = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    if opts.dry_run:
-                        updated = SwitchRecord.from_dict(sw.to_dict())
-                        updated.state = SwitchState.FAILED
-                        updated.last_error = f"Unhandled worker exception: {exc}"
-                    else:
-                        with manifest_lock:
-                            sw.state = SwitchState.FAILED
-                            sw.last_error = f"Unhandled worker exception: {exc}"
-                        updated = sw
-                processed.append(updated)
-                if updated.state in (SwitchState.FAILED, SwitchState.REPLACE_RECOMMENDED):
-                    wave_ok = False
-                    if not opts.dry_run:
-                        with manifest_lock:
-                            mark_ancestor_holds(updated, all_switches, topo)
+                for fut in as_completed(futures):
+                    sw = futures[fut]
+                    try:
+                        updated = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        if opts.dry_run:
+                            updated = SwitchRecord.from_dict(sw.to_dict())
+                            updated.state = SwitchState.FAILED
+                            updated.last_error = f"Unhandled worker exception: {exc}"
+                        else:
+                            with manifest_lock:
+                                sw.state = SwitchState.FAILED
+                                sw.last_error = f"Unhandled worker exception: {exc}"
+                            updated = sw
+                    processed.append(updated)
+                    if updated.state in (SwitchState.FAILED, SwitchState.REPLACE_RECOMMENDED):
+                        wave_ok = False
+                        if not opts.dry_run:
+                            with manifest_lock:
+                                mark_ancestor_holds(updated, all_switches, topo)
+        except KeyboardInterrupt:
+            _safe_persist()
+            raise
 
         _safe_persist()
         if not wave_ok:

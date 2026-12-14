@@ -813,13 +813,13 @@ def test_orchestrator_replans_when_live_switch_is_older_than_manifest(tmp_path: 
         checksums[hop.package_filename] = md5_hex
 
     # Manifest mistakenly thinks switch is on 23.2R2-S3 (1 hop away),
-    # but live switch is actually on 21.2R3-S8 (3 hops away: 22.2 -> 23.2 -> 23.4)!
+    # but live switch is actually on 21.4R3-S12 (3 hops away: 22.2 -> 23.2 -> 23.4)!
     sw = _sw("STALE_OLDER_SW", version="23.2R2-S3")
     tr = FakeJunosTransport(
         sw.hostname,
         sw.model,
         sw.serial_number,
-        running_version="21.2R3-S8",
+        running_version="21.4R3-S12",
         fail_http_copy=True,
         checksums_by_filename=checksums,
     )
@@ -1077,7 +1077,7 @@ def test_verifier_regressions_proceed_no_space_stale_hop_replan_and_ip_normaliza
     assert res_done.state == SwitchState.COMPLETED
     assert res_done.current_version == "23.4R2-S8"
 
-    # Case B: Live switch is OLDER (21.2R3-S8) than manifest (23.2R2-S3); stale hop 23.4R2-S8 has
+    # Case B: Live switch is OLDER (21.4R3-S12) than manifest (23.2R2-S3); stale hop 23.4R2-S8 has
     # release_notes_reviewed=False, while true next hop 22.2R3-S5 IS reviewed & valid -> executes 22.2!
     hop_22_2 = next(h for h in pol.hops if h.target_version == "22.2R3-S5")
     hop_23_4 = pol.hops[-1]
@@ -1093,7 +1093,7 @@ def test_verifier_regressions_proceed_no_space_stale_hop_replan_and_ip_normaliza
         sw_older.hostname,
         sw_older.model,
         sw_older.serial_number,
-        running_version="21.2R3-S8",
+        running_version="21.4R3-S12",
         fail_http_copy=True,
         checksums_by_filename={hop_22_2.package_filename: md5_22},
     )

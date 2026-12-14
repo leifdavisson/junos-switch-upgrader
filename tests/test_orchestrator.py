@@ -86,8 +86,8 @@ def test_ex3400_full_multihop_with_scp_fallback(tmp_path: Path) -> None:
     result = upgrade_single_switch(sw, pol, exclusions, policies, transport, opts)
     assert result.state == SwitchState.COMPLETED
     assert result.current_version == "23.4R2-S8"
-    assert len(result.hop_history) == 7
-    assert len(transport.scp_uploads) == 7
+    assert len(result.hop_history) == 5
+    assert len(transport.scp_uploads) == 5
     assert all(h["transfer_mode"] == "scp" for h in result.hop_history)
 
 

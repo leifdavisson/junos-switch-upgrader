@@ -2306,3 +2306,385 @@ def test_netmiko_transport_recovers_from_freebsd_csh_prompt(monkeypatch) -> None
 
 
 
+def test_checks_multi_re_scan_case_insensitive_serial_and_simultaneous_benign_alarms(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-RE JSON scanning, case-insensitive serial, and simultaneous benign alarms."""
+    from junos_upgrader.checks import (
+        _extract_json_section,
+        evaluate_hardware_and_fs_triage,
+        run_prechecks,
+    )
+
+    # 1. _extract_json_section scans past items[0] when items[0] lacks the section
+    multi_re_data = {
+        "multi-routing-engine-results": [
+            {
+                "multi-routing-engine-item": [
+                    {"re-name": [{"data": "fpc0"}]},
+                    {"re-name": [{"data": "fpc1"}], "software-information": [{"host-name": [{"data": "vc-sw"}]}]},
+                ]
+            }
+        ]
+    }
+    assert _extract_json_section(multi_re_data, "software-information") == {
+        "host-name": [{"data": "vc-sw"}]
+    }
+
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = pol.hops[-1]
+
+    # 2. Simultaneous benign minor alarms (/var usage + rescue unset) -> NEEDS_REMEDIATION, not hard_stop
+    sw = _make_sw("MULTI_ALARM_SW", "ex3400-48p", "23.2R2-S3")
+    tr = FakeJunosTransport(
+        hostname=sw.hostname,
+        model=sw.model,
+        serial_number=sw.serial_number.lower(),  # lowercase serial in manifest vs uppercase in hw_out
+        running_version=sw.current_version,
+        sys_alarms=(
+            "2 alarms currently active\n"
+            "Alarm time               Class  Description\n"
+            "2026-12-01 10:00:00 UTC  Minor  /var partition usage is high\n"
+            "2026-12-01 10:00:00 UTC  Minor  Rescue configuration is not set\n"
+        ),
+        chas_alarms="No alarms currently active",
+    )
+    verdict, checks = evaluate_hardware_and_fs_triage(
+        tr, sw, pol, tmp_path / "ev_multi", tmp_path / "cfg_multi"
+    )
+    assert verdict == TriageVerdict.NEEDS_REMEDIATION
+    assert all(c.passed for c in checks if c.hard_stop)
+
+    # 3. Case-insensitive serial match in run_prechecks
+    fw_dir = tmp_path / "fw"
+    pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
+    create_valid_tgz(pkg_path, comment="arm-32")
+    pre_checks = run_prechecks(
+        tr,
+        sw,
+        pol,
+        hop,
+        tmp_path / "ev_pre",
+        tmp_path / "cfg_pre",
+        local_pkg_file=pkg_path,
+        require_release_notes=False,
+    )
+    id_chk = [c for c in pre_checks if c.name == "identity_and_version"][0]
+    assert id_chk.passed is True
+
+    # 4. Empty show chassis environment fails closed as REPLACE_RECOMMENDED
+    sw_empty_env = _make_sw("EMPTY_ENV_SW", "ex3400-48p", "23.2R2-S3")
+    tr_empty_env = FakeJunosTransport(
+        hostname=sw_empty_env.hostname,
+        model=sw_empty_env.model,
+        serial_number=sw_empty_env.serial_number,
+        running_version=sw_empty_env.current_version,
+        chassis_env="",
+        sys_alarms="No alarms currently active",
+        chas_alarms="No alarms currently active",
+    )
+    verdict_empty, _ = evaluate_hardware_and_fs_triage(
+        tr_empty_env, sw_empty_env, pol, tmp_path / "ev_empty", tmp_path / "cfg_empty"
+    )
+    assert verdict_empty == TriageVerdict.REPLACE_RECOMMENDED
+
+
+def test_transfer_external_http_priority_and_broken_pipe_handling(
+    tmp_path: Path,
+) -> None:
+    """Verify external-http overrides local server and BrokenPipeError does not send_error."""
+    import http.client
+
+    from junos_upgrader.transfer import UnifiedFirmwareServer, stage_or_stream_package
+
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = pol.hops[-1]
+
+    fw_dir = tmp_path / "fw"
+    pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
+    create_valid_tgz(pkg_path, comment="arm-32")
+
+    sw = _make_sw("EXT_HTTP_SW", "ex3400-48p", "23.2R2-S3")
+    tr = FakeJunosTransport(sw.hostname, sw.model, sw.serial_number, sw.current_version)
+    srv = UnifiedFirmwareServer(firmware_dir=fw_dir, bind_host="127.0.0.1", port=0)
+    srv.start()
+    try:
+        outcome = stage_or_stream_package(
+            transport=tr,
+            switch=sw,
+            policy=pol,
+            hop=hop,
+            firmware_dir=fw_dir,
+            server=srv,
+            external_base_url="https://198.51.100.50/repo",
+            transfer_mode="external-http",
+        )
+        assert any(
+            cmd.startswith("file copy https://198.51.100.50/repo/") for cmd in tr.commands_executed
+        )
+        assert outcome.remote_staged_path == f"/var/tmp/{hop.package_filename}"
+
+        # Simulate client disconnect mid-stream (aborted GET after HTTP 200 headers)
+        url = srv.build_http_url(
+            "127.0.0.1", f"juniper/ex3400/{hop.train}/{hop.package_filename}"
+        )
+        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=3)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        assert resp.status == 200
+        resp.read(16)
+        conn.close()
+    finally:
+        srv.stop()
+
+
+def test_orchestrator_post_backup_failure_does_not_skew_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If post-upgrade backup_and_recovery raises, current_version and hop_history must not advance."""
+    import junos_upgrader.drivers.junos as junos_drv_mod
+
+    _, policies, exclusions = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = pol.hops[-1]
+
+    fw_dir = tmp_path / "fw"
+    pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
+    _, md5_hex, _ = create_valid_tgz(pkg_path, comment="arm-32")
+
+    sw = _make_sw("BACKUP_FAIL_SW", "ex3400-48p", "23.2R2-S3")
+    tr = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        checksums_by_filename={hop.package_filename: md5_hex},
+    )
+
+    orig_backup = junos_drv_mod.JunosSwitchDriver.backup_and_recovery
+    call_count = 0
+
+    def _fail_post_backup(self, *args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if kwargs.get("save_rescue") is True and call_count >= 2:
+            raise OSError("disk full saving post-upgrade backup")
+        return orig_backup(self, *args, **kwargs)
+
+    monkeypatch.setattr(junos_drv_mod.JunosSwitchDriver, "backup_and_recovery", _fail_post_backup)
+    opts = UpgradeOptions(
+        firmware_base_url="http://127.0.0.1:1/fw",
+        firmware_dir=fw_dir,
+        evidence_root=tmp_path / "ev",
+        config_root=tmp_path / "cfg",
+        manifest_path=tmp_path / "manifest.json",
+        change_number="CHG_BK",
+        operator="netops",
+        transfer_mode="scp",
+        require_release_notes=False,
+        reboot_poll_interval=0.0,
+        reboot_wait_down_seconds=0.0,
+        post_settle_seconds=0.0,
+        reconnect_timeout_seconds=0.0,
+    )
+    res = upgrade_single_switch(sw, pol, exclusions, policies, tr, opts)
+    assert res.state == SwitchState.FAILED
+    assert res.current_version == "23.2R2-S3"
+    assert res.hop_history == []
+
+
+def test_run_interactive_yes_swallows_netmiko_read_timeout_when_allow_disconnect_true() -> None:
+    """Netmiko 4.3+ raises ReadTimeout (not NetmikoTimeoutException) when reboot drops the prompt."""
+    from netmiko import ReadTimeout
+
+    from junos_upgrader.junos_client import CredentialSet, NetmikoJunosTransport
+
+    class _RebootDropConn:
+        def send_command(self, cmd: str, **_kwargs) -> str:
+            if cmd == "request system reboot":
+                return "Reboot the system ? [yes,no] (no) "
+            if cmd == "yes":
+                raise ReadTimeout("Pattern not detected after reboot disconnect")
+            return ""
+
+    tr = NetmikoJunosTransport("192.0.2.10", [CredentialSet("admin", "pw")])
+    tr._conn = _RebootDropConn()
+    out = tr.run_interactive_yes("request system reboot", read_timeout=5, allow_disconnect=True)
+    assert "Reboot the system ?" in out
+
+    with pytest.raises(ReadTimeout):
+        tr.run_interactive_yes("request system reboot", read_timeout=5, allow_disconnect=False)
+
+
+def test_junos_client_configure_fallback_user_and_password_redaction() -> None:
+    """Cover configure_local_fallback_user happy paths, commit check rollback, and secret redaction."""
+    from junos_upgrader.junos_client import CredentialSet, NetmikoJunosTransport
+
+    class _MockCfgConn:
+        def __init__(self, *, commit_check_ok: bool = True, raise_with_pw: str = "") -> None:
+            self.commit_check_ok = commit_check_ok
+            self.raise_with_pw = raise_with_pw
+            self.cmds: list[str] = []
+            self.exited = False
+
+        def config_mode(self, config_command: str = "configure") -> str:
+            self.cmds.append(config_command)
+            return "Entering configuration mode\n[edit]\n"
+
+        def exit_config_mode(self) -> str:
+            self.exited = True
+            return "Exiting configuration mode\n"
+
+        def send_command(self, cmd: str, **_kwargs) -> str:
+            self.cmds.append(cmd)
+            if self.raise_with_pw and cmd == self.raise_with_pw:
+                raise RuntimeError(f"failed sending secret {self.raise_with_pw}")
+            if cmd == "commit check":
+                return (
+                    "configuration check succeeds"
+                    if self.commit_check_ok
+                    else "error: configuration check-out failed"
+                )
+            if cmd.startswith("commit comment"):
+                return "commit complete"
+            return ""
+
+    tr = NetmikoJunosTransport("192.0.2.10", [CredentialSet("admin", "pw")])
+
+    # 1. Password happy path
+    c1 = _MockCfgConn(commit_check_ok=True)
+    tr._conn = c1
+    ok1, msg1 = tr.configure_local_fallback_user("fb_user", password="MySecret#2026")
+    assert ok1 is True
+    assert "fb_user" in msg1
+    assert c1.exited is True
+
+    # 2. SSH public key happy path
+    c2 = _MockCfgConn(commit_check_ok=True)
+    tr._conn = c2
+    ok2, _ = tr.configure_local_fallback_user(
+        "fb_key", ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey comment"
+    )
+    assert ok2 is True
+    assert any("authentication ssh-ed25519" in c for c in c2.cmds)
+
+    # 3. commit check failure triggers rollback 0
+    c3 = _MockCfgConn(commit_check_ok=False)
+    tr._conn = c3
+    ok3, msg3 = tr.configure_local_fallback_user("fb_fail", password="MySecret#2026")
+    assert ok3 is False
+    assert "rolled back" in msg3
+    assert "rollback 0" in c3.cmds
+
+    # 4. Exception containing password is redacted
+    c4 = _MockCfgConn(raise_with_pw="SuperSecretPw!99")
+    tr._conn = c4
+    ok4, msg4 = tr.configure_local_fallback_user("fb_err", password="SuperSecretPw!99")
+    assert ok4 is False
+    assert "SuperSecretPw!99" not in msg4
+    assert "<redacted>" in msg4
+
+
+def test_verify_staged_checksum_rejects_nested_subpath_and_scan_under_contents(
+    tmp_path: Path,
+) -> None:
+    """Verify nested /var/tmp/sub/pkg.tgz is rejected and scan_dir under contents/ still scans."""
+    from junos_upgrader.drivers.junos import JunosSwitchDriver
+    from junos_upgrader.firmware_fetcher import scan_and_ingest_directory
+
+    drv = JunosSwitchDriver()
+    tr = FakeJunosTransport("SW", "ex3400-48p", "SN1", "23.4R2-S8")
+    ok, msg = drv.verify_staged_checksum(
+        tr, "/var/tmp/sub/junos-arm-32-23.4R2-S8.tgz", "md5", "a" * 32
+    )
+    assert ok is False
+    assert "direct file" in msg
+
+    scan_root = tmp_path / "contents" / "drop"
+    fw_dir = tmp_path / "fw"
+    _, md5_hex, _ = create_valid_tgz(
+        scan_root / "junos-arm-32-23.4R2-S8.tgz", comment="arm-32"
+    )
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    rel_copy = tmp_path / "approved-releases.yml"
+    rel_copy.write_text(RELEASES_YML.read_text(encoding="utf-8"), encoding="utf-8")
+    ingested = scan_and_ingest_directory(
+        scan_root, fw_dir, rel_copy, policies, update_manifest=False
+    )
+    assert len(ingested) == 1
+    assert ingested[0]["md5"] == md5_hex
+
+
+def test_windows_portability_helpers_and_ssh_agent_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Windows UTF-8 console setup, idle sleep guard, and win32 ssh-agent fallback."""
+    import sys
+    import types
+
+    import netmiko
+    from netmiko import NetmikoAuthenticationException
+
+    import junos_upgrader.cli as cli_mod
+    import junos_upgrader.junos_client as jc_mod
+
+    # 1. _configure_utf8_console calls reconfigure(encoding="utf-8", errors="replace")
+    calls: list[tuple[str, str]] = []
+
+    class _FakeStream:
+        def reconfigure(self, *, encoding: str, errors: str) -> None:
+            calls.append((encoding, errors))
+
+    monkeypatch.setattr(sys, "stdout", _FakeStream())
+    monkeypatch.setattr(sys, "stderr", _FakeStream())
+    cli_mod._configure_utf8_console()
+    assert calls == [("utf-8", "replace"), ("utf-8", "replace")]
+
+    # 2. _prevent_windows_sleep invokes SetThreadExecutionState on win32 and restores in finally
+    exec_states: list[int] = []
+    fake_kernel32 = types.SimpleNamespace(
+        SetThreadExecutionState=lambda state: exec_states.append(state)
+    )
+    fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(kernel32=fake_kernel32))
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+    monkeypatch.setattr(cli_mod.sys, "platform", "win32")
+    with cli_mod._prevent_windows_sleep():
+        assert exec_states == [0x80000001]
+    assert exec_states == [0x80000001, 0x80000000]
+
+    # 3. NetmikoJunosTransport encrypted-key fallback activates on win32 even without SSH_AUTH_SOCK
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(jc_mod.sys, "platform", "win32")
+    connect_calls: list[dict[str, object]] = []
+
+    class _FakeConn:
+        def find_prompt(self) -> str:
+            return "admin@sw> "
+
+        def send_command(self, *_a, **_kw) -> str:
+            return "Screen length set to 0"
+
+        def disconnect(self) -> None:
+            pass
+
+    def _fake_connect(**kwargs):
+        connect_calls.append(kwargs)
+        if kwargs.get("use_keys"):
+            raise NetmikoAuthenticationException("Private key file is encrypted")
+        return _FakeConn()
+
+    monkeypatch.setattr(netmiko, "ConnectHandler", _fake_connect)
+    tr = jc_mod.NetmikoJunosTransport(
+        "192.0.2.10", [jc_mod.CredentialSet("admin", key_file="~/.ssh/id_ed25519")]
+    )
+    tr.connect()
+    assert len(connect_calls) == 2
+    assert connect_calls[1]["allow_agent"] is True
+    tr.disconnect()
