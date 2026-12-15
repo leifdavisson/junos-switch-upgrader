@@ -2763,3 +2763,66 @@ def test_historical_commit_confirmed_does_not_fail_clean_commit_state(tmp_path: 
     )
     c_map_bad = {c.name: c for c in checks_bad}
     assert c_map_bad["clean_commit_state"].passed is False
+
+
+def test_postcheck_ignores_internal_pfe_pfh_and_allows_self_rooted_stp_mac_shift() -> None:
+    """EX3400 18.1->21.4 removes pfe-/pfh- pseudo-interfaces and shifts self-root bridge MAC by 1."""
+    from junos_upgrader.checks import run_postchecks
+
+    pre_base = {
+        "show version": "Junos: 18.1R3-S4.2\n",
+        "show system alarms": "No alarms currently active\n",
+        "show chassis alarms": "No alarms currently active\n",
+        "show interfaces terse": (
+            "me0                     up    up\n"
+            "me0.0                   up    up   inet     192.0.2.10/24\n"
+            "pfe-0/0/0               up    up\n"
+            "pfe-0/0/0.16383         up    up   inet\n"
+            "pfh-0/0/0               up    up\n"
+            "pfh-0/0/0.16383         up    up   inet\n"
+            "pfh-0/0/0.16384         up    up   inet\n"
+        ),
+        "show lldp neighbors": "",
+        "show spanning-tree bridge": (
+            "STP bridge parameters\n"
+            "  Root ID   : 32768.00:00:5e:00:53:1b\n"
+            "  Local parameters\n"
+            "    Bridge ID : 32768.00:00:5e:00:53:1b\n"
+        ),
+        "show poe controller": "",
+        "show configuration | display set | no-more": "set version 18.1R3-S4.2\n",
+    }
+    post_base = {
+        "show version": "Junos: 21.4R3-S10.13\n",
+        "show system alarms": "No alarms currently active\n",
+        "show chassis alarms": "No alarms currently active\n",
+        "show interfaces terse": (
+            "me0                     up    up\n"
+            "me0.0                   up    up   inet     192.0.2.10/24\n"
+        ),
+        "show lldp neighbors": "",
+        "show spanning-tree bridge": (
+            "STP bridge parameters\n"
+            "  Root ID   : 32768.00:00:5e:00:53:1a\n"
+            "  Local parameters\n"
+            "    Bridge ID : 32768.00:00:5e:00:53:1a\n"
+        ),
+        "show poe controller": "",
+        "show configuration | display set | no-more": "set version 21.4R3-S10.13\n",
+    }
+    checks = run_postchecks(pre_base, post_base, expected_version="21.4R3-S10.13")
+    c_map = {c.name: c for c in checks}
+    assert c_map["interfaces_up_preserved"].passed is True
+    assert c_map["rstp_root_preserved"].passed is True
+
+    # Upstream root bridge changing (not self-rooted) MUST still fail
+    post_bad_root = dict(post_base)
+    post_bad_root["show spanning-tree bridge"] = (
+        "STP bridge parameters\n"
+        "  Root ID   : 4096.00:00:5e:00:53:ff\n"
+        "  Local parameters\n"
+        "    Bridge ID : 32768.00:00:5e:00:53:1a\n"
+    )
+    checks_bad = run_postchecks(pre_base, post_bad_root, expected_version="21.4R3-S10.13")
+    c_map_bad = {c.name: c for c in checks_bad}
+    assert c_map_bad["rstp_root_preserved"].passed is False

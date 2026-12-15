@@ -8,6 +8,7 @@ import ipaddress
 import json
 import re
 import shlex
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,33 @@ _HEAVY_BASELINE_COMMANDS = frozenset(
 
 _STORAGE_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([BKMGT])?$", re.IGNORECASE)
 _ROOT_ID_RE = re.compile(r"Root ID\s*:\s*(\S+)", re.IGNORECASE)
+_BRIDGE_ID_RE = re.compile(r"Bridge ID\s*:\s*(\S+)", re.IGNORECASE)
+_INTERNAL_PSEUDO_IFACE_PREFIXES = (
+    "pfe-",
+    "pfh-",
+    "bme",
+    "cbp",
+    "demux",
+    "dsc",
+    "esi",
+    "fte",
+    "gre",
+    "ipip",
+    "jsrv",
+    "lc-",
+    "lsi",
+    "mtun",
+    "pimd",
+    "pime",
+    "pip",
+    "pp0",
+    "tap",
+    "vtep",
+    "gr-",
+    "ip-",
+    "lt-",
+    "ut-",
+)
 _SNAPSHOT_VER_RE = re.compile(r"Junos version\s*:\s*(\S+)", re.IGNORECASE)
 _FLASH_ERROR_RE = re.compile(
     r"(g_vfs_done|"
@@ -133,6 +161,63 @@ _COMMIT_ERR_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _HISTORICAL_COMMIT_ENTRY_RE = re.compile(r"^\s*[1-9]\d*\s+\d{4}-\d{2}-\d{2}\b")
+_CURRENT_TIME_RE = re.compile(
+    r"Current time:\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def parse_junos_current_time(uptime_output: str) -> datetime | None:
+    """Parse `Current time: YYYY-MM-DD HH:MM:SS <TZ>` from `show system uptime`."""
+    match = _CURRENT_TIME_RE.search(uptime_output)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def check_system_clock_skew(
+    uptime_output: str,
+    *,
+    now: datetime | None = None,
+    max_skew_hours: float = 24.0,
+) -> CheckResult:
+    """Detect switch clock drift that can break Junos veriexec package certificate validation."""
+    sw_time = parse_junos_current_time(uptime_output)
+    if sw_time is None:
+        return CheckResult(
+            name="system_clock_skew",
+            passed=True,
+            hard_stop=False,
+            severity="info",
+            message="Switch clock timestamp not reported in `show system uptime`.",
+        )
+    ref_now = now or datetime.now()
+    delta_hours = abs((ref_now - sw_time).total_seconds()) / 3600.0
+    if sw_time.year < ref_now.year or delta_hours > max_skew_hours:
+        return CheckResult(
+            name="system_clock_skew",
+            passed=False,
+            hard_stop=False,
+            severity="warn",
+            message=(
+                f"Switch clock ({sw_time.strftime('%Y-%m-%d %H:%M:%S')}) is skewed by "
+                f"{delta_hours:.1f}h vs controller ({ref_now.strftime('%Y-%m-%d %H:%M:%S')}); "
+                "stale clocks cause `veriexec: certificate is not yet valid` during install. "
+                "Run `precheck --fix` or `set date` / fix NTP."
+            ),
+        )
+    return CheckResult(
+        name="system_clock_skew",
+        passed=True,
+        hard_stop=False,
+        severity="info",
+        message=f"Switch clock is in sync ({sw_time.strftime('%Y-%m-%d %H:%M:%S')}).",
+    )
+
+
 _CLI_ERROR_RE = re.compile(
     r"(?:^\s*error:|syntax error|unknown command|permission denied)",
     re.IGNORECASE | re.MULTILINE,
@@ -914,6 +999,7 @@ def remediate_precheck_issues(
     fallback_ssh_key: str | None = None,
     needs_fallback_user: bool = False,
     commit_state_clean: bool = True,
+    sync_clock: bool = False,
 ) -> list[str]:
     """Run safe non-rebooting precheck remediations (storage cleanup, optional fallback user, rescue save, optional pkg purge)."""
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -961,6 +1047,16 @@ def remediate_precheck_issues(
         )
     else:
         actions.append(f"Executed `request system storage cleanup no-confirm` (free={free_mb} MB).")
+
+    # 1b. Optional clock sync when switch clock is skewed (prevents veriexec cert validity failures)
+    if sync_clock:
+        date_arg = datetime.now().strftime("%Y%m%d%H%M.%S")
+        date_out = transport.run_command(f"set date {date_arg}", read_timeout=30)
+        (evidence_dir / "clock_sync_fix.txt").write_text(date_out, encoding="utf-8")
+        actions.append(
+            f"Synced switch clock via `set date {date_arg}` "
+            "(prevents veriexec certificate-validity failures)."
+        )
 
     # 2. Optional explicit local SSH fallback super-user creation (only when AAA-only & clean commit state)
     created_fallback = False
@@ -1501,6 +1597,10 @@ def run_prechecks(
         )
     )
 
+    # 4b. System clock skew check (prevents `veriexec: certificate is not yet valid` on stale RTC/NTP)
+    uptime_out = transport.run_command("show system uptime")
+    checks.append(check_system_clock_skew(uptime_out))
+
     # 5. Console access gate (Core requires console_port unless allow_no_console; transit warns)
     if switch.role.lower() == "core" and not switch.console_port:
         checks.append(
@@ -1583,6 +1683,8 @@ def _extract_up_interfaces(terse_output: str) -> set[str]:
     for line in terse_output.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[1].lower() == "up" and parts[2].lower() == "up":
+            if parts[0].lower().startswith(_INTERNAL_PSEUDO_IFACE_PREFIXES):
+                continue
             up.add(parts[0])
     return up
 
@@ -1766,17 +1868,29 @@ def run_postchecks(
         )
     )
 
-    pre_stp = _ROOT_ID_RE.findall(pre_baseline.get("show spanning-tree bridge", ""))
-    post_stp = _ROOT_ID_RE.findall(post_baseline.get("show spanning-tree bridge", ""))
-    stp_ok = pre_stp == post_stp
+    pre_stp_text = pre_baseline.get("show spanning-tree bridge", "")
+    post_stp_text = post_baseline.get("show spanning-tree bridge", "")
+    pre_stp = _ROOT_ID_RE.findall(pre_stp_text)
+    post_stp = _ROOT_ID_RE.findall(post_stp_text)
+    pre_bridge = _BRIDGE_ID_RE.findall(pre_stp_text)
+    post_bridge = _BRIDGE_ID_RE.findall(post_stp_text)
+    self_rooted_shift = (
+        bool(pre_stp) and bool(post_stp) and pre_stp == pre_bridge and post_stp == post_bridge
+    )
+    stp_ok = (pre_stp == post_stp) or self_rooted_shift
     checks.append(
         CheckResult(
             name="rstp_root_preserved",
             passed=stp_ok,
             message=(
                 "RSTP root bridge ID matches pre-upgrade baseline."
-                if stp_ok
-                else f"RSTP root bridge ID changed after upgrade (pre={pre_stp}, post={post_stp})!"
+                if pre_stp == post_stp
+                else (
+                    "Switch remained its own RSTP root bridge "
+                    f"(local bridge MAC offset updated: pre={pre_stp}, post={post_stp})."
+                    if self_rooted_shift
+                    else f"RSTP root bridge ID changed after upgrade (pre={pre_stp}, post={post_stp})!"
+                )
             ),
         )
     )

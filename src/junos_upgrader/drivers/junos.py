@@ -356,9 +356,9 @@ class JunosSwitchDriver:
         else:
             cmd = "request system snapshot recovery"
         if hasattr(transport, "run_interactive_yes"):
-            out = transport.run_interactive_yes(cmd, read_timeout=300, allow_disconnect=False)
+            out = transport.run_interactive_yes(cmd, read_timeout=600, allow_disconnect=False)
         else:
-            out = transport.run_command(cmd, read_timeout=300)
+            out = transport.run_command(cmd, read_timeout=600)
         lower_out = out.lower()
         ok = bool(lower_out.strip()) and not any(tok in lower_out for tok in _SNAPSHOT_FAIL_TOKENS)
         return ok, out.strip()

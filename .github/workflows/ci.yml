@@ -68,30 +68,34 @@ jobs:
       - name: Parse PowerShell AST
         shell: pwsh
         run: |
-          $errors = $null
-          $tokens = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "setup-windows.ps1"),
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors -and $errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1")) {
+            $errors = $null
+            $tokens = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $psFile),
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($psFile): $($_.ToString())" }
+              exit 1
+            }
+            Write-Host "$psFile AST parsed cleanly."
           }
-          Write-Host "setup-windows.ps1 AST parsed cleanly."
 
       - name: Run PSScriptAnalyzer
         shell: pwsh
         run: |
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
-          $findings = Invoke-ScriptAnalyzer -Path "setup-windows.ps1" -Severity Error
-          if ($findings) {
-            $findings | Format-Table -AutoSize
-            exit 1
+          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1")) {
+            $findings = Invoke-ScriptAnalyzer -Path $psFile -Severity Error
+            if ($findings) {
+              $findings | Format-Table -AutoSize
+              exit 1
+            }
+            Write-Host "PSScriptAnalyzer passed with 0 errors on $psFile."
           }
-          Write-Host "PSScriptAnalyzer passed with 0 errors."
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})

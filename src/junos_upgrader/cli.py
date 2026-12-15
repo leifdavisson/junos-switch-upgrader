@@ -1293,6 +1293,7 @@ def precheck_cmd(
                 and sw.state not in (SwitchState.REPLACE_RECOMMENDED, SwitchState.COMPLETED)
             ):
                 needs_fb = any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
+                needs_clock = any(c.name == "system_clock_skew" and not c.passed for c in checks)
                 commit_clean = not any(
                     c.name == "clean_commit_state" and not c.passed for c in checks
                 )
@@ -1308,6 +1309,7 @@ def precheck_cmd(
                     fallback_ssh_key=fb_ssh_key_text,
                     needs_fallback_user=needs_fb,
                     commit_state_clean=commit_clean,
+                    sync_clock=needs_clock,
                 )
                 for action in actions:
                     console.print(
@@ -2032,6 +2034,182 @@ def recover_password_cmd(
             console.print(f"[dim]Sanitized console log: {rich_escape(str(result.log_path))}[/dim]")
     else:
         raise click.ClickException(result.message)
+
+
+@main.command("harden")
+@click.option(
+    "--manifest",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_MANIFEST,
+    show_default=True,
+    callback=_manifest_callback,
+)
+@click.option("--site", default=None, help="Filter by site name.")
+@click.option("--host", "hosts", multiple=True, help="Target specific hostname(s) or IP(s).")
+@click.option("--credentials-file", type=click.Path(path_type=Path), default=None)
+@click.option("--username", default=None)
+@click.option("--password", default=None)
+@click.option("--password-stdin", is_flag=True, default=False)
+@click.option("--key-file", default=None)
+@click.option(
+    "--dns",
+    "dns_servers",
+    multiple=True,
+    help="DNS server IPv4/IPv6 (repeatable; e.g. 1 internal + 1 external).",
+)
+@click.option(
+    "--ntp",
+    "ntp_servers",
+    multiple=True,
+    help="NTP server IP/hostname (repeatable; first is marked prefer + boot-server).",
+)
+@click.option(
+    "--syslog-host",
+    "syslog_hosts",
+    multiple=True,
+    help="Optional central syslog server IP/hostname (`any notice`).",
+)
+@click.option(
+    "--harden-ssh/--no-harden-ssh",
+    default=True,
+    show_default=True,
+    help="Enforce SSHv2, root-login deny, connection-limit 10, rate-limit 5.",
+)
+@click.option(
+    "--disable-jweb",
+    is_flag=True,
+    default=False,
+    help="Remove `system services web-management` (reduces EX3400 attack surface & flash overhead).",
+)
+@click.option(
+    "--clean-debug-traceoptions/--no-clean-debug-traceoptions",
+    default=True,
+    show_default=True,
+    help="Delete verbose `system processes dhcp-service traceoptions`.",
+)
+@click.option(
+    "--syslog-archive/--no-syslog-archive",
+    default=True,
+    show_default=True,
+    help="Set `system syslog file messages archive size 1m files 5`.",
+)
+@click.option(
+    "--auto-snapshot/--no-auto-snapshot",
+    default=True,
+    show_default=True,
+    help="Ensure `system auto-snapshot` is enabled.",
+)
+@click.option(
+    "--ignore-me0-alarm",
+    is_flag=True,
+    default=False,
+    help="Set `chassis alarm management-ethernet link-down ignore` (for unplugged closet me0).",
+)
+@click.option(
+    "--enable-lldp/--no-enable-lldp",
+    default=True,
+    show_default=True,
+    help="Ensure `protocols lldp interface all` is enabled.",
+)
+@click.option(
+    "--save-rescue/--no-save-rescue",
+    default=True,
+    show_default=True,
+    help="Save Junos rescue configuration after committing.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Run `commit check` and rollback without committing.",
+)
+def harden_cmd(
+    manifest: Path,
+    site: str | None,
+    hosts: tuple[str, ...],
+    credentials_file: Path | None,
+    username: str | None,
+    password: str | None,
+    password_stdin: bool,
+    key_file: str | None,
+    dns_servers: tuple[str, ...],
+    ntp_servers: tuple[str, ...],
+    syslog_hosts: tuple[str, ...],
+    harden_ssh: bool,
+    disable_jweb: bool,
+    clean_debug_traceoptions: bool,
+    syslog_archive: bool,
+    auto_snapshot: bool,
+    ignore_me0_alarm: bool,
+    enable_lldp: bool,
+    save_rescue: bool,
+    dry_run: bool,
+) -> None:
+    """Apply site-generic post-upgrade baseline hardening (DNS/NTP, SSH, syslog, rescue)."""
+    from junos_upgrader.hardening import (
+        BaselineHardeningOptions,
+        apply_baseline_hardening,
+        build_hardening_commands,
+    )
+
+    opts = BaselineHardeningOptions(
+        dns_servers=list(dns_servers),
+        ntp_servers=list(ntp_servers),
+        harden_ssh=harden_ssh,
+        disable_jweb=disable_jweb,
+        clean_debug_traceoptions=clean_debug_traceoptions,
+        syslog_archive=syslog_archive,
+        syslog_hosts=list(syslog_hosts),
+        auto_snapshot=auto_snapshot,
+        ignore_me0_alarm=ignore_me0_alarm,
+        enable_lldp=enable_lldp,
+        save_rescue=save_rescue,
+        dry_run=dry_run,
+    )
+    try:
+        preview_cmds = build_hardening_commands(opts)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    all_switches = _load_inventory_or_exit(manifest)
+    targets = [
+        sw
+        for sw in _filter_switches(
+            all_switches, site=site, model=None, hosts=hosts, include_excluded=True
+        )
+        if sw.state not in (SwitchState.EXCLUDED, SwitchState.REPLACE_RECOMMENDED)
+    ]
+    if not targets:
+        raise click.ClickException("No switches matched the requested filters.")
+
+    creds = _load_creds_or_exit(credentials_file, username, password, password_stdin, key_file)
+    factory = _make_transport_factory(creds)
+
+    console.print(
+        f"[cyan]Prepared {len(preview_cmds)} baseline hardening command(s) for "
+        f"{len(targets)} switch(es){' (DRY-RUN)' if dry_run else ''}.[/cyan]"
+    )
+    failures = 0
+    for sw in targets:
+        _progress_status(f"[{sw.hostname}] Applying baseline hardening ({sw.management_ip})...")
+        transport = factory(sw)
+        try:
+            transport.connect()
+            ok, msg, _ = apply_baseline_hardening(transport, opts)
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            msg = str(exc)
+        finally:
+            transport.disconnect()
+
+        if ok:
+            console.print(f"[green]PASS[/green] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+        else:
+            failures += 1
+            console.print(f"[red]FAIL[/red] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+
+    if failures:
+        raise click.ClickException(f"{failures} switch(es) failed baseline hardening.")
 
 
 if __name__ == "__main__":
