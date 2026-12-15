@@ -239,7 +239,7 @@ def _resolve_password(password: str | None, password_stdin: bool) -> str | None:
     if password_stdin:
         if pwd_from_cli:
             raise click.ClickException("Cannot combine --password and --password-stdin.")
-        return click.get_text_stream("stdin").readline().rstrip("\r\n")
+        return sys.stdin.readline().rstrip("\r\n")
     if pwd_from_cli:
         console.print(
             "[yellow]WARN:[/yellow] Passing --password on the command line may expose credentials "
