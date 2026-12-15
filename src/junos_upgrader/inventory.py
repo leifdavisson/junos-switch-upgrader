@@ -363,7 +363,7 @@ def _probe_single_switch_detailed(
     free_mb, stor_mounts = parse_junos_storage(stor_json)
     tmpfs_mb = stor_mounts.get("/.mount/tmp")
     if tmpfs_mb is None:
-        tmpfs_mb = stor_mounts.get("/tmp")
+        tmpfs_mb = stor_mounts.get("/tmp")  # nosec B108
     arch_source = ver_json if ver_json.strip().startswith("{") else (ver_txt or ver_json)
     arch = extract_switch_arch(arch_source)
     neighbors = _parse_lldp_json(lldp_json, stp_json)

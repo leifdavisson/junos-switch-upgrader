@@ -551,11 +551,15 @@ def test_ex3400_sanitized_live_evidence_replay(tmp_path: Path) -> None:
                                     "package-information": [
                                         {
                                             "name": [{"data": "junos-ex-3400"}],
-                                            "comment": [{"data": "JUNOS EX  Software Suite [18.1R3-S12.2]"}],
+                                            "comment": [
+                                                {"data": "JUNOS EX  Software Suite [18.1R3-S12.2]"}
+                                            ],
                                         },
                                         {
                                             "name": [{"data": "os-kernel"}],
-                                            "comment": [{"data": "JUNOS OS Kernel 32-bit [20201105]"}],
+                                            "comment": [
+                                                {"data": "JUNOS OS Kernel 32-bit [20201105]"}
+                                            ],
                                         },
                                         {
                                             "name": [{"data": "os-runtime-arm-32"}],

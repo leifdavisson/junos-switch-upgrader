@@ -543,7 +543,9 @@ def test_campus_live_prep_fixes_poe_nomore_tmpfs_storage_and_cli(tmp_path: Path)
     assert verdict_ro == TriageVerdict.NEEDS_REMEDIATION
     assert sw_low.state == SwitchState.READY
     # #12: flash_log_scan uses | no-more
-    assert any("show log messages" in cmd and "| no-more" in cmd for cmd in tr_low.commands_executed)
+    assert any(
+        "show log messages" in cmd and "| no-more" in cmd for cmd in tr_low.commands_executed
+    )
 
     verdict_rw, _ = evaluate_hardware_and_fs_triage(
         tr_low, sw_low, pol, tmp_path / "ev_rw", tmp_path / "cfg_rw", execute_cleanup=True
@@ -757,7 +759,7 @@ def test_check_local_ssh_fallback_unit_matrix() -> None:
         (
             "set system authentication-order tacplus\n"
             "set system login user localadmin class super-user\n"
-            'set system login user localadmin authentication ssh-rsa '
+            "set system login user localadmin authentication ssh-rsa "
             '"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQFakeTestPublicKeyMaterialOnly '
             'netops@example.invalid"\n'
         ),
@@ -765,7 +767,7 @@ def test_check_local_ssh_fallback_unit_matrix() -> None:
         (
             "set system authentication-order [ tacplus password ]\n"
             "set system login user localadmin class super-user\n"
-            'set system login user localadmin authentication ssh-ecdsa '
+            "set system login user localadmin authentication ssh-ecdsa "
             '"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIFakeTestKeyMaterialOnly '
             'netops@example.invalid"\n'
         ),
@@ -776,7 +778,7 @@ def test_check_local_ssh_fallback_unit_matrix() -> None:
             "set system login user localadmin authentication "
             'encrypted-password "$6$test$DummyHash"\n'
             "deactivate system login user localadmin authentication encrypted-password\n"
-            'set system login user localadmin authentication ssh-ed25519 '
+            "set system login user localadmin authentication ssh-ed25519 "
             '"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeTestPublicKeyMaterialOnly"\n'
         ),
         # root-login allow
@@ -1541,7 +1543,7 @@ def test_precheck_fix_remediates_rescue_and_storage_and_preserves_staged_var_tmp
         ),
         var_tmp_output="-rw-r--r-- 1 root wheel 200000000 Nov 01 12:00 old-stale.tgz\n",
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_1))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_1)
 
     ev_1 = tmp_path / "ev1"
     res_1 = runner.invoke(
@@ -1597,7 +1599,7 @@ def test_precheck_fix_remediates_rescue_and_storage_and_preserves_staged_var_tmp
             "-rw-r--r-- 1 root wheel 200000000 Nov 01 12:00 stray-old.tgz\n"
         ),
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_2))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_2)
 
     res_2 = runner.invoke(
         cli_mod.main,
@@ -1671,7 +1673,7 @@ def test_precheck_fix_skips_remediation_on_identity_failure_or_replace_recommend
             "2026-07-31 03:48:14 PDT  Minor  Rescue configuration is not set"
         ),
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_id))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_id)
     res_id = runner.invoke(
         cli_mod.main,
         [
@@ -1710,7 +1712,7 @@ def test_precheck_fix_skips_remediation_on_identity_failure_or_replace_recommend
             "2026-07-31 03:48:14 PDT  Minor  Rescue configuration is not set"
         ),
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_ro))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_ro)
     res_ro = runner.invoke(
         cli_mod.main,
         [
@@ -1779,7 +1781,7 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
         cleanup_reclaim_mb=50,  # 200 MB < 250 MB floor
         pkg_purge_reclaim_mb=200,  # 400 MB >= 250 MB floor
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_1))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_1)
 
     ev_1 = tmp_path / "ev_purge"
     base_args_1 = [
@@ -1830,7 +1832,7 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
         cleanup_reclaim_mb=200,  # 350 MB >= 250 MB floor already met
         pkg_purge_reclaim_mb=200,
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_2))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_2)
     res_enough = runner.invoke(
         cli_mod.main,
         [
@@ -1868,7 +1870,7 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
         cleanup_reclaim_mb=0,
         pkg_purge_reclaim_mb=500,
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr_3))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr_3)
     res_ex44 = runner.invoke(
         cli_mod.main,
         [
@@ -1940,7 +1942,7 @@ def test_precheck_fix_with_aaa_only_ssh_gate_applies_safe_fixes_but_keeps_lockou
         "build_topology_graph",
         lambda sws, origin=None: build_topology_graph(sws, origin=origin or TEST_ORIGIN),
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: (lambda _sw: tr))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda creds: lambda _sw: tr)
 
     runner = CliRunner()
     base_args = [
@@ -2019,7 +2021,9 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
     ev_dir = tmp_path / "ev"
     stale_ev = ev_dir / sw.site / "precheck" / sw.hostname
     stale_ev.mkdir(parents=True)
-    (stale_ev / "show_system_alarms.txt").write_text("No alarms currently active\n", encoding="utf-8")
+    (stale_ev / "show_system_alarms.txt").write_text(
+        "No alarms currently active\n", encoding="utf-8"
+    )
 
     pub_key_file = tmp_path / "fallback.pub"
     pub_key_file.write_text(
@@ -2037,11 +2041,10 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
             "2026-07-31 03:48:14 PDT  Minor  Rescue configuration is not set"
         ),
         config_set_extra=(
-            "set system authentication-order radius\n"
-            "set system login user remote class super-user"
+            "set system authentication-order radius\nset system login user remote class super-user"
         ),
     )
-    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda _creds: (lambda _sw: tr))
+    monkeypatch.setattr(cli_mod, "_make_transport_factory", lambda _creds: lambda _sw: tr)
 
     runner = CliRunner()
     common = [
@@ -2064,7 +2067,8 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
 
     # 1. --create-fallback-user requires --fix
     res_nofix = runner.invoke(
-        cli_mod.main, [*common, "--create-fallback-user", "localadmin", "--fallback-ssh-key", str(pub_key_file)]
+        cli_mod.main,
+        [*common, "--create-fallback-user", "localadmin", "--fallback-ssh-key", str(pub_key_file)],
     )
     assert res_nofix.exit_code != 0
     assert "--create-fallback-user requires --fix" in res_nofix.output
@@ -2072,7 +2076,14 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
     # 2. Declining interactive confirmation aborts cleanly without touching switch
     res_decline = runner.invoke(
         cli_mod.main,
-        [*common, "--fix", "--create-fallback-user", "localadmin", "--fallback-ssh-key", str(pub_key_file)],
+        [
+            *common,
+            "--fix",
+            "--create-fallback-user",
+            "localadmin",
+            "--fallback-ssh-key",
+            str(pub_key_file),
+        ],
         input="n\n",
     )
     assert res_decline.exit_code != 0
@@ -2083,7 +2094,14 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
     #    ignores stale show_system_alarms.txt, and transitions AAA-only switch to PASS!
     res_approve = runner.invoke(
         cli_mod.main,
-        [*common, "--fix", "--create-fallback-user", "localadmin", "--fallback-ssh-key", str(pub_key_file)],
+        [
+            *common,
+            "--fix",
+            "--create-fallback-user",
+            "localadmin",
+            "--fallback-ssh-key",
+            str(pub_key_file),
+        ],
         input="y\n",
     )
     assert res_approve.exit_code == 0, res_approve.output
@@ -2135,9 +2153,7 @@ def test_discover_live_targets_progress_callback(tmp_path: Path, monkeypatch) ->
     assert "Found 5 host(s) with SSH open" in joined
     assert "Found Junos switch: SW_LAB_01 (192.0.2.10)" in joined
     assert "Found Juniper device (no switch upgrade policy): FW_LAB_01 (192.0.2.11)" in joined
-    assert (
-        "Probed 5/5 SSH host(s) (2 Junos, 1 auth failed, 1 non-Junos, 1 timeout/err)" in joined
-    )
+    assert "Probed 5/5 SSH host(s) (2 Junos, 1 auth failed, 1 non-Junos, 1 timeout/err)" in joined
     assert "Auth failed on 1 SSH host(s): 192.0.2.12" in joined
     assert "Building topology graph & saving 2 switch(es)" in joined
 
@@ -2305,7 +2321,6 @@ def test_netmiko_transport_recovers_from_freebsd_csh_prompt(monkeypatch) -> None
     assert transport.connected_username == "root"
 
 
-
 def test_checks_multi_re_scan_case_insensitive_serial_and_simultaneous_benign_alarms(
     tmp_path: Path,
 ) -> None:
@@ -2322,7 +2337,10 @@ def test_checks_multi_re_scan_case_insensitive_serial_and_simultaneous_benign_al
             {
                 "multi-routing-engine-item": [
                     {"re-name": [{"data": "fpc0"}]},
-                    {"re-name": [{"data": "fpc1"}], "software-information": [{"host-name": [{"data": "vc-sw"}]}]},
+                    {
+                        "re-name": [{"data": "fpc1"}],
+                        "software-information": [{"host-name": [{"data": "vc-sw"}]}],
+                    },
                 ]
             }
         ]
@@ -2429,9 +2447,7 @@ def test_transfer_external_http_priority_and_broken_pipe_handling(
         assert outcome.remote_staged_path == f"/var/tmp/{hop.package_filename}"
 
         # Simulate client disconnect mid-stream (aborted GET after HTTP 200 headers)
-        url = srv.build_http_url(
-            "127.0.0.1", f"juniper/ex3400/{hop.train}/{hop.package_filename}"
-        )
+        url = srv.build_http_url("127.0.0.1", f"juniper/ex3400/{hop.train}/{hop.package_filename}")
         path = "/" + url.split("://", 1)[1].split("/", 1)[1]
         conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=3)
         conn.request("GET", path)
@@ -2609,9 +2625,7 @@ def test_verify_staged_checksum_rejects_nested_subpath_and_scan_under_contents(
 
     scan_root = tmp_path / "contents" / "drop"
     fw_dir = tmp_path / "fw"
-    _, md5_hex, _ = create_valid_tgz(
-        scan_root / "junos-arm-32-23.4R2-S8.tgz", comment="arm-32"
-    )
+    _, md5_hex, _ = create_valid_tgz(scan_root / "junos-arm-32-23.4R2-S8.tgz", comment="arm-32")
     _, policies, _ = load_release_catalog(RELEASES_YML)
     rel_copy = tmp_path / "approved-releases.yml"
     rel_copy.write_text(RELEASES_YML.read_text(encoding="utf-8"), encoding="utf-8")
@@ -2688,3 +2702,64 @@ def test_windows_portability_helpers_and_ssh_agent_fallback(
     assert len(connect_calls) == 2
     assert connect_calls[1]["allow_agent"] is True
     tr.disconnect()
+
+
+def test_historical_commit_confirmed_does_not_fail_clean_commit_state(tmp_path: Path) -> None:
+    """Historical `commit confirmed` entries (commits 1..N) must not trigger clean_commit_state."""
+    from junos_upgrader.checks import run_prechecks
+
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = pol.hops[0]
+    sw = _make_sw("HIST_COMMIT_SW", "ex3400-48p", "18.1R3-S4.2")
+
+    class _HistoricalCommitTransport(FakeJunosTransport):
+        def __init__(self, commit_output: str) -> None:
+            super().__init__(sw.hostname, sw.model, sw.serial_number, sw.current_version)
+            self._commit_output = commit_output
+
+        def run_command(self, command: str, read_timeout: int = 60) -> str:
+            if command.strip() == "show system commit":
+                return self._commit_output
+            return super().run_command(command, read_timeout=read_timeout)
+
+    # 1. Clean commit 0 with historical `commit confirmed` in entry 3 -> PASS
+    hist_out = (
+        "0   2026-12-14 16:06:02 PST by root via cli\n"
+        "1   2025-04-28 16:26:55 PDT by netops via cli\n"
+        "2   2019-07-31 10:03:29 PDT by root via other\n"
+        "3   2019-07-31 09:52:57 PDT by netops via cli commit confirmed, rollback in 10mins\n"
+    )
+    tr_ok = _HistoricalCommitTransport(hist_out)
+    checks_ok = run_prechecks(
+        transport=tr_ok,
+        switch=sw,
+        policy=pol,
+        hop=hop,
+        evidence_dir=tmp_path / "ev_ok",
+        config_root=tmp_path / "cfg_ok",
+        require_release_notes=False,
+        allow_unverified_checksums=True,
+    )
+    c_map_ok = {c.name: c for c in checks_ok}
+    assert c_map_ok["clean_commit_state"].passed is True
+
+    # 2. Active `commit confirmed` on commit 0 -> FAIL
+    active_out = (
+        "0   2026-12-14 16:06:02 PST by netops via cli commit confirmed, rollback in 10mins\n"
+        "1   2025-04-28 16:26:55 PDT by netops via cli\n"
+    )
+    tr_bad = _HistoricalCommitTransport(active_out)
+    checks_bad = run_prechecks(
+        transport=tr_bad,
+        switch=sw,
+        policy=pol,
+        hop=hop,
+        evidence_dir=tmp_path / "ev_bad",
+        config_root=tmp_path / "cfg_bad",
+        require_release_notes=False,
+        allow_unverified_checksums=True,
+    )
+    c_map_bad = {c.name: c for c in checks_bad}
+    assert c_map_bad["clean_commit_state"].passed is False

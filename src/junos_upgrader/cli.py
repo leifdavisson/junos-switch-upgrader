@@ -145,7 +145,9 @@ def _warn_multihop_readiness(
             if (not chk or "replace" in chk) and not allow_unverified_checksums:
                 gaps.append(f"{pol.family_dir} {hop.target_version}: placeholder/missing checksum")
             if resolve_local_firmware_file(firmware_dir, pol, hop) is None:
-                gaps.append(f"{pol.family_dir} {hop.target_version}: missing {hop.package_filename}")
+                gaps.append(
+                    f"{pol.family_dir} {hop.target_version}: missing {hop.package_filename}"
+                )
     if gaps:
         console.print(
             "[bold yellow]PRE-FLIGHT READINESS WARNING:[/bold yellow] "
@@ -155,6 +157,8 @@ def _warn_multihop_readiness(
             console.print(f"  [yellow]•[/yellow] {rich_escape(g)}")
         if len(gaps) > 12:
             console.print(f"  [yellow]... and {len(gaps) - 12} more[/yellow]")
+
+
 DEFAULT_MANIFEST = Path("deliverables/site-inventory.json")
 DEFAULT_RELEASES = Path("manifests/approved-releases.yml")
 DEFAULT_FIRMWARE_DIR = Path("firmware")
@@ -213,9 +217,7 @@ def _resolve_default_path(path: Path, default_rel: Path) -> Path:
     return path
 
 
-def _manifest_callback(
-    _ctx: click.Context, _param: click.Parameter, value: Path
-) -> Path:
+def _manifest_callback(_ctx: click.Context, _param: click.Parameter, value: Path) -> Path:
     """Resolve DEFAULT_MANIFEST once so reads and writes always target the same file."""
     return _resolve_default_path(value, DEFAULT_MANIFEST)
 
@@ -1157,7 +1159,9 @@ def precheck_cmd(
                     confirmation_prompt=True,
                 )
             if not fb_password or any(ch in fb_password for ch in ("\r", "\n")):
-                raise click.ClickException("Fallback user password must be non-empty and single-line.")
+                raise click.ClickException(
+                    "Fallback user password must be non-empty and single-line."
+                )
 
     releases_path = _resolve_releases_arg(releases)
     _, policies, exclusions = load_release_catalog(releases_path)
@@ -1174,7 +1178,9 @@ def precheck_cmd(
         return
 
     if clean_fb_user and not assume_yes:
-        auth_desc = f"SSH public key ({fallback_ssh_key})" if fb_ssh_key_text else "password (hidden)"
+        auth_desc = (
+            f"SSH public key ({fallback_ssh_key})" if fb_ssh_key_text else "password (hidden)"
+        )
         host_preview = ", ".join(sw.hostname for sw in targets[:10])
         if len(targets) > 10:
             host_preview += f", ... (+{len(targets) - 10} more)"
@@ -1286,9 +1292,7 @@ def precheck_cmd(
                 and not identity_failed
                 and sw.state not in (SwitchState.REPLACE_RECOMMENDED, SwitchState.COMPLETED)
             ):
-                needs_fb = any(
-                    c.name == "local_ssh_fallback" and not c.passed for c in checks
-                )
+                needs_fb = any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
                 commit_clean = not any(
                     c.name == "clean_commit_state" and not c.passed for c in checks
                 )
@@ -1893,6 +1897,141 @@ def upgrade_cmd(
         raise click.ClickException(
             "Wave halted due to switch failure or hardware triage quarantine."
         )
+
+
+@main.command("recover-password")
+@click.option(
+    "--port",
+    required=True,
+    help="Serial console device (e.g. /dev/ttyUSB0 on Linux, COM3 on Windows).",
+)
+@click.option("--baud", default=9600, show_default=True, type=int, help="Serial console baud rate.")
+@click.option(
+    "--admin-user",
+    default=None,
+    help="Optional local super-user account to create/update alongside root (e.g. admin).",
+)
+@click.option(
+    "--me0-dhcp",
+    is_flag=True,
+    default=False,
+    help="Configure `interfaces me0 unit 0 family inet dhcp` during recovery.",
+)
+@click.option(
+    "--me0-ip",
+    default=None,
+    help="Configure a static CIDR on `me0.0` during recovery (e.g. 192.0.2.10/24).",
+)
+@click.option(
+    "--password-stdin",
+    is_flag=True,
+    default=False,
+    help="Read the new recovery password from stdin instead of prompting interactively.",
+)
+@click.option(
+    "--reboot/--no-reboot",
+    default=True,
+    show_default=True,
+    help="Automatically reboot into normal multi-user Junos after committing.",
+)
+@click.option(
+    "--boot-timeout",
+    default=300,
+    show_default=True,
+    type=int,
+    help="Seconds to wait for the switch boot loader after power-cycling.",
+)
+@click.option(
+    "--cli-timeout",
+    default=240,
+    show_default=True,
+    type=int,
+    help="Seconds to wait for the Junos recovery CLI prompt.",
+)
+@click.option(
+    "--log-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional sanitized serial console log path (defaults to deliverables/evidence/).",
+)
+def recover_password_cmd(
+    port: str,
+    baud: int,
+    admin_user: str | None,
+    me0_dhcp: bool,
+    me0_ip: str | None,
+    password_stdin: bool,
+    reboot: bool,
+    boot_timeout: int,
+    cli_timeout: int,
+    log_file: Path | None,
+) -> None:
+    """Recover root/admin password over serial console (EX2300/EX3400/EX4100/EX4300/EX4600/QFX)."""
+    from junos_upgrader.console_recovery import (
+        RecoveryOptions,
+        open_serial_transport,
+        recover_junos_password,
+        validate_me0_cidr,
+    )
+
+    if me0_dhcp and me0_ip:
+        raise click.ClickException("Specify either --me0-dhcp or --me0-ip, not both.")
+    if admin_user:
+        try:
+            admin_user = validate_fallback_username(admin_user)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    if me0_ip:
+        try:
+            me0_ip = validate_me0_cidr(me0_ip)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    if password_stdin:
+        raw_pw = sys.stdin.readline().rstrip("\r\n")
+    else:
+        raw_pw = os.environ.get("JUNOS_RECOVERY_PASSWORD", "")
+        if not raw_pw:
+            raw_pw = click.prompt(
+                "New root/admin password",
+                hide_input=True,
+                confirmation_prompt=True,
+            )
+    if not raw_pw or any(ch in raw_pw for ch in ("\r", "\n")):
+        raise click.ClickException("Recovery password must be non-empty and single-line.")
+
+    resolved_log = log_file
+    if resolved_log is None:
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        resolved_log = Path("deliverables/evidence") / f"console-recovery-{stamp}.log"
+
+    try:
+        transport = open_serial_transport(port=port, baudrate=baud)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(f"Unable to open serial console {port}: {exc}") from exc
+
+    opts = RecoveryOptions(
+        new_password=raw_pw,
+        admin_user=admin_user,
+        me0_dhcp=me0_dhcp,
+        me0_ip=me0_ip,
+        reboot_after=reboot,
+        boot_timeout_seconds=float(boot_timeout),
+        cli_timeout_seconds=float(cli_timeout),
+        log_path=resolved_log,
+        status_cb=_progress_status,
+    )
+    try:
+        result = recover_junos_password(transport, opts)
+    finally:
+        transport.close()
+
+    if result.success:
+        console.print(f"[green]{rich_escape(result.message)}[/green]")
+        if result.log_path:
+            console.print(f"[dim]Sanitized console log: {rich_escape(str(result.log_path))}[/dim]")
+    else:
+        raise click.ClickException(result.message)
 
 
 if __name__ == "__main__":

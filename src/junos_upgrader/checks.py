@@ -132,6 +132,7 @@ _COMMIT_ERR_RE = re.compile(
     r"automatically\s+rolled\s+back|auto-rollback)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+_HISTORICAL_COMMIT_ENTRY_RE = re.compile(r"^\s*[1-9]\d*\s+\d{4}-\d{2}-\d{2}\b")
 _CLI_ERROR_RE = re.compile(
     r"(?:^\s*error:|syntax error|unknown command|permission denied)",
     re.IGNORECASE | re.MULTILINE,
@@ -630,7 +631,7 @@ def evaluate_hardware_and_fs_triage(
     if parsed_mounts:
         tmpfs_mb = parsed_mounts.get("/.mount/tmp")
         if tmpfs_mb is None:
-            tmpfs_mb = parsed_mounts.get("/tmp")
+            tmpfs_mb = parsed_mounts.get("/tmp")  # nosec B108
         switch.tmpfs_free_mb = tmpfs_mb
 
     # 1. Read-only mount check (fail-closed if mount output is empty or permission-denied)
@@ -939,7 +940,7 @@ def remediate_precheck_issues(
     if parsed_mounts:
         tmpfs_mb = parsed_mounts.get("/.mount/tmp")
         if tmpfs_mb is None:
-            tmpfs_mb = parsed_mounts.get("/tmp")
+            tmpfs_mb = parsed_mounts.get("/tmp")  # nosec B108
         switch.tmpfs_free_mb = tmpfs_mb
 
     preserved = {p.strip() for p in (preserve or set()) if p.strip()}
@@ -959,9 +960,7 @@ def remediate_precheck_issues(
             "Skipped `request system storage cleanup no-confirm` to protect preserved /var/tmp package."
         )
     else:
-        actions.append(
-            f"Executed `request system storage cleanup no-confirm` (free={free_mb} MB)."
-        )
+        actions.append(f"Executed `request system storage cleanup no-confirm` (free={free_mb} MB).")
 
     # 2. Optional explicit local SSH fallback super-user creation (only when AAA-only & clean commit state)
     created_fallback = False
@@ -1048,7 +1047,7 @@ def remediate_precheck_issues(
             if post_mounts:
                 tmpfs_mb = post_mounts.get("/.mount/tmp")
                 if tmpfs_mb is None:
-                    tmpfs_mb = post_mounts.get("/tmp")
+                    tmpfs_mb = post_mounts.get("/tmp")  # nosec B108
                 switch.tmpfs_free_mb = tmpfs_mb
         else:
             actions.append(
@@ -1229,9 +1228,7 @@ def check_local_ssh_fallback(
                                 if op == "set":
                                     if value:
                                         if auth_type == "encrypted-password":
-                                            _clear_auth_type(
-                                                user_auth_methods, username, auth_type
-                                            )
+                                            _clear_auth_type(user_auth_methods, username, auth_type)
                                         user_auth_methods.setdefault(username, set()).add(
                                             (auth_type, value)
                                         )
@@ -1239,9 +1236,9 @@ def check_local_ssh_fallback(
                                         _clear_auth_type(user_auth_methods, username, auth_type)
                                 elif op == "deactivate":
                                     if not tokens[7:]:
-                                        deactivated_user_auth_types.setdefault(
-                                            username, set()
-                                        ).add(auth_type)
+                                        deactivated_user_auth_types.setdefault(username, set()).add(
+                                            auth_type
+                                        )
                                     elif value:
                                         deactivated_user_auth_methods.setdefault(
                                             username, set()
@@ -1480,11 +1477,17 @@ def run_prechecks(
         )
     )
 
-    # 4. Clean commit state (detect pending commit-confirmed rollback / uncommitted errors, ignoring commit comments)
+    # 4. Clean commit state (check header + current commit 0 only; ignore historical commits 1..N
+    # and commit comments so old `commit confirmed` entries from years ago never false-positive)
     commit_out = transport.run_command("show system commit")
-    non_comment_commit = "\n".join(
-        ln for ln in commit_out.splitlines() if not ln.lstrip().lower().startswith("comment:")
-    )
+    active_commit_lines: list[str] = []
+    for ln in commit_out.splitlines():
+        if _HISTORICAL_COMMIT_ENTRY_RE.match(ln):
+            break
+        if ln.lstrip().lower().startswith("comment:"):
+            continue
+        active_commit_lines.append(ln)
+    non_comment_commit = "\n".join(active_commit_lines)
     commit_ok = not bool(_COMMIT_ERR_RE.search(non_comment_commit))
     checks.append(
         CheckResult(

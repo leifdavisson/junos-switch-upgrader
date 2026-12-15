@@ -596,8 +596,6 @@ def test_scan_and_ingest_skips_nested_firmware_dir(tmp_path: Path) -> None:
     assert results_parent == []
 
     # Scanning fw_dir directly still inspects it
-    results_direct = scan_and_ingest_directory(
-        fw_dir, fw_dir, rel, policies, update_manifest=False
-    )
+    results_direct = scan_and_ingest_directory(fw_dir, fw_dir, rel, policies, update_manifest=False)
     assert len(results_direct) == 1
     assert results_direct[0]["status"] == "ingested"

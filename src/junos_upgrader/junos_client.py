@@ -43,7 +43,9 @@ def validate_fallback_username(username: str) -> str:
 
 def parse_ssh_public_key(raw_key: str) -> tuple[str, str]:
     """Validate an OpenSSH public key line and return (junos_auth_type, sanitized_key_line)."""
-    lines = [ln.strip() for ln in raw_key.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    lines = [
+        ln.strip() for ln in raw_key.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    ]
     if len(lines) != 1:
         raise ValueError("SSH public key file must contain exactly one public key line.")
     key_line = lines[0]
@@ -489,7 +491,10 @@ class NetmikoJunosTransport:
                     read_timeout=120,
                 )
             )
-            if "configuration check succeeds" not in check_out.lower() or "error:" in check_out.lower():
+            if (
+                "configuration check succeeds" not in check_out.lower()
+                or "error:" in check_out.lower()
+            ):
                 self._conn.send_command("rollback 0", expect_string=r"#\s*$", read_timeout=30)
                 self._conn.exit_config_mode()
                 return False, f"commit check failed (rolled back): {check_out.strip()}"

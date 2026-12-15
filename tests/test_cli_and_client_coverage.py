@@ -365,7 +365,9 @@ def test_junos_client_connect_variants_and_cli_discover_create_latest(
         '{"credentials": [{"username": "", "password": "skip"}, {"username": "ops2", "key_file": "~/.ssh/k2"}]}',
         encoding="utf-8",
     )
-    loaded_m = jc_mod.load_credentials(credentials_file=creds_multi, username="cli_u", password="cli_p")
+    loaded_m = jc_mod.load_credentials(
+        credentials_file=creds_multi, username="cli_u", password="cli_p"
+    )
     assert loaded_m[0].username == "cli_u"
     assert any(c.username == "ops2" for c in loaded_m)
 
@@ -376,7 +378,9 @@ def test_junos_client_connect_variants_and_cli_discover_create_latest(
         jc_mod.validate_fallback_username("root")
 
     # connect failure across all credentials raises
-    monkeypatch.setattr(netmiko, "ConnectHandler", lambda **_k: (_ for _ in ()).throw(OSError("down")))
+    monkeypatch.setattr(
+        netmiko, "ConnectHandler", lambda **_k: (_ for _ in ()).throw(OSError("down"))
+    )
     tr_fail = jc_mod.NetmikoJunosTransport("192.0.2.10", [jc_mod.CredentialSet("admin", "pw")])
     with pytest.raises(OSError, match="down"):
         tr_fail.connect()
@@ -499,19 +503,32 @@ def test_orchestrator_wait_for_reboot_and_reconnect_polling() -> None:
 
     # Never goes down before wait_down_seconds expires -> returns False
     t_never_down = _FlakyRebootTransport([True, True, True, True])
-    assert _wait_for_reboot(t_never_down, timeout_seconds=1, poll_interval=0.01, wait_down_seconds=0.03) is False
+    assert (
+        _wait_for_reboot(
+            t_never_down, timeout_seconds=1, poll_interval=0.01, wait_down_seconds=0.03
+        )
+        is False
+    )
 
     # Goes down, stays down once, then comes back up -> returns True
     t_reboot = _FlakyRebootTransport([False, False, True])
-    assert _wait_for_reboot(t_reboot, timeout_seconds=1, poll_interval=0.01, wait_down_seconds=0.1) is True
+    assert (
+        _wait_for_reboot(t_reboot, timeout_seconds=1, poll_interval=0.01, wait_down_seconds=0.1)
+        is True
+    )
 
     # Never comes back up after going down -> returns False
     t_dead = _FlakyRebootTransport([False, False, False, False, False])
-    assert _wait_for_reboot(t_dead, timeout_seconds=0, poll_interval=0.01, wait_down_seconds=0.1) is False
+    assert (
+        _wait_for_reboot(t_dead, timeout_seconds=0, poll_interval=0.01, wait_down_seconds=0.1)
+        is False
+    )
 
     # Reconnect retries with small backoff and succeeds
     t_reconn = _FlakyRebootTransport([], fail_connects=2)
-    assert _reconnect_post_reboot(t_reconn, poll_interval=0.01, reconnect_timeout_seconds=1.0) is None
+    assert (
+        _reconnect_post_reboot(t_reconn, poll_interval=0.01, reconnect_timeout_seconds=1.0) is None
+    )
 
 
 def test_vibe_sanity_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -536,14 +553,19 @@ def test_vibe_sanity_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     manifest.write_text('{"switches": []}', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("JUNOS_UPGRADER_HOME", str(home_dir))
-    assert cli_mod._resolve_default_path(cli_mod.DEFAULT_MANIFEST, cli_mod.DEFAULT_MANIFEST) == manifest
+    assert (
+        cli_mod._resolve_default_path(cli_mod.DEFAULT_MANIFEST, cli_mod.DEFAULT_MANIFEST)
+        == manifest
+    )
 
     # 3. junos_sim_shell rejects non-http/https schemes in file copy
     sim_path = Path(__file__).resolve().parents[1] / "lab" / "junos-sim"
     if sim_path.is_dir():
         import importlib.util
 
-        spec = importlib.util.spec_from_file_location("junos_sim_shell", sim_path / "junos_sim_shell.py")
+        spec = importlib.util.spec_from_file_location(
+            "junos_sim_shell", sim_path / "junos_sim_shell.py"
+        )
         assert spec is not None and spec.loader is not None
         sim_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(sim_mod)
@@ -554,7 +576,5 @@ def test_vibe_sanity_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
             "version": "18.1R3-S4.2",
             "arch": "arm-32",
         }
-        out, _, _ = sim_mod._handle_operational(
-            "file copy file:///etc/passwd /tmp/out", sim_state
-        )
+        out, _, _ = sim_mod._handle_operational("file copy file:///etc/passwd /tmp/out", sim_state)
         assert "unsupported source scheme" in out

@@ -38,9 +38,7 @@ def _lab_credentials() -> list[CredentialSet]:
     password = os.environ.get("JUNOS_LAB_PASSWORD", "")
     key_file = os.environ.get("JUNOS_LAB_KEY_FILE") or None
     if not user or (not password and not key_file):
-        pytest.skip(
-            "JUNOS_LAB_USER and JUNOS_LAB_PASSWORD (or JUNOS_LAB_KEY_FILE) are required."
-        )
+        pytest.skip("JUNOS_LAB_USER and JUNOS_LAB_PASSWORD (or JUNOS_LAB_KEY_FILE) are required.")
     return [CredentialSet(username=user, password=password, key_file=key_file, name="lab")]
 
 

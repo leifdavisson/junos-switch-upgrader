@@ -1138,7 +1138,9 @@ def test_verifier_regressions_proceed_no_space_stale_hop_replan_and_ip_normaliza
     assert dummy_handler._is_loopback_client() is True
 
 
-def _create_large_valid_tgz(dest: Path, payload_bytes: int, comment: str = "arm-32") -> tuple[Path, str]:
+def _create_large_valid_tgz(
+    dest: Path, payload_bytes: int, comment: str = "arm-32"
+) -> tuple[Path, str]:
     """Create a valid gzipped tar archive >= payload_bytes using incompressible random bytes."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     comment_file = dest.parent / f".comment_{dest.stem}.tmp"
@@ -1253,7 +1255,9 @@ def test_two_phase_stage_idempotent_and_upgrade_reuses_tmpfs_no_copy(tmp_path: P
 
     with UnifiedFirmwareServer(firmware_dir=fw_dir, port=0, bind_host="127.0.0.1") as srv:
         stage_opts = _fast_opts(base_url, tmp_path, fw_dir, stage_only=True)
-        staged1 = upgrade_single_switch(sw34, pol34, exclusions, policies, tr34, stage_opts, server=srv)
+        staged1 = upgrade_single_switch(
+            sw34, pol34, exclusions, policies, tr34, stage_opts, server=srv
+        )
         assert staged1.state == SwitchState.STAGED
         assert staged1.staged_package == f"/tmp/{hop34.package_filename}"
         assert any(
@@ -1279,7 +1283,9 @@ def test_two_phase_stage_idempotent_and_upgrade_reuses_tmpfs_no_copy(tmp_path: P
         tr34.commands_executed.clear()
         tr34.scp_uploads.clear()
         up_opts = _fast_opts(base_url, tmp_path, fw_dir, auto_cleanup=True)
-        final34 = upgrade_single_switch(staged2, pol34, exclusions, policies, tr34, up_opts, server=srv)
+        final34 = upgrade_single_switch(
+            staged2, pol34, exclusions, policies, tr34, up_opts, server=srv
+        )
         assert final34.state == SwitchState.COMPLETED
         assert final34.hop_history[0]["transfer_mode"] == "pre-staged"
         assert not any(c.startswith("file copy ") for c in tr34.commands_executed)
@@ -1406,9 +1412,7 @@ def test_insufficient_tmpfs_boundary_falls_back_to_http_stream_or_var_tmp(
     ["ERROR: Installation failed", "not enough space on /tmp", ""],
 )
 @pytest.mark.parametrize("staged_dir", ["/tmp", "/var/tmp"])
-def test_install_failure_cleans_up_tmp_and_var_tmp(
-    fail_out: str, staged_dir: str
-) -> None:
+def test_install_failure_cleans_up_tmp_and_var_tmp(fail_out: str, staged_dir: str) -> None:
     _, policies, _ = load_release_catalog(RELEASES_YML)
     pol = match_platform_policy("ex3400-48p", policies)
     assert pol is not None
@@ -1471,7 +1475,9 @@ def test_http_stream_install_failure_skips_file_delete_and_checksum_failure_clea
                 fail_http_copy=True,
                 checksum_override="f" * 32,
             )
-            opts = _fast_opts(base_url, tmp_path / f"run_{stage_only}_{use_tmpfs}", fw_dir, stage_only=stage_only)
+            opts = _fast_opts(
+                base_url, tmp_path / f"run_{stage_only}_{use_tmpfs}", fw_dir, stage_only=stage_only
+            )
             res = upgrade_single_switch(sw, pol, exclusions, policies, tr, opts)
             expected_path = (
                 f"/tmp/{hop.package_filename}" if use_tmpfs else f"/var/tmp/{hop.package_filename}"

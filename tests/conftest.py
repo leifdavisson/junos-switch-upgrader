@@ -196,9 +196,7 @@ class FakeJunosTransport:
                         "available-blocks": [
                             {
                                 "data": str(self.free_storage_mb * 2048),
-                                "attributes": {
-                                    "junos:format": f"{self.free_storage_mb}M"
-                                },
+                                "attributes": {"junos:format": f"{self.free_storage_mb}M"},
                             }
                         ],
                         "mounted-on": [{"data": self.storage_mount}],
@@ -211,9 +209,7 @@ class FakeJunosTransport:
                             "available-blocks": [
                                 {
                                     "data": str(self.tmpfs_free_mb * 2048),
-                                    "attributes": {
-                                        "junos:format": f"{self.tmpfs_free_mb}M"
-                                    },
+                                    "attributes": {"junos:format": f"{self.tmpfs_free_mb}M"},
                                 }
                             ],
                             "mounted-on": [{"data": self.tmpfs_mount}],
