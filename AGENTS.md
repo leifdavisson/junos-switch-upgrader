@@ -10,11 +10,13 @@ All production code lives under `src/junos_upgrader/`:
 
 | Module | Responsibility |
 | --- | --- |
-| `cli.py` | Click CLI entry points (`init-repo`, `discover`, `precheck`, `stage`, `upgrade`, `reset-state`, `firmware`, etc.) & Rich live progress output |
+| `cli.py` | Click CLI entry points (`init-repo`, `discover`, `precheck`, `stage`, `upgrade`, `harden`, `recover-password`, `reset-state`, `firmware`, etc.) & Rich live progress output |
 | `orchestrator.py` | Leaf-first wave execution (`run_upgrade_batches`), single-switch multi-hop state machine (`upgrade_single_switch`), reboot/reconnect polling |
-| `drivers/base.py` & `drivers/junos.py` | `SwitchDriver` abstraction and Junos implementation (precheck, baseline, backup/rescue, staging, checksum verification, `install_and_reboot`, postcheck, recovery snapshot) |
+| `drivers/base.py` & `drivers/junos.py` | `SwitchDriver` abstraction and Junos implementation (precheck, baseline, backup/rescue, staging, checksum verification, `install_and_reboot`, postcheck, `600s` recovery snapshot) |
 | `junos_client.py` | `SwitchTransport` interface & `NetmikoJunosTransport` (SSH, `run_interactive_yes`, SCP, `configure_local_fallback_user`, TCP reachability) |
-| `checks.py` | Pre-upgrade health/storage/alarm/SSH/AAA/checksum/triage checks, baseline capture, post-upgrade validation & config diffing |
+| `checks.py` | Pre-upgrade health/storage/alarm/SSH/AAA/clock-skew/checksum/triage checks, baseline capture, post-upgrade validation & config diffing |
+| `hardening.py` | Site-generic post-upgrade baseline hardening (`apply_baseline_hardening`: DNS/NTP, SSHv2, J-Web, debug traceoptions, syslog archive, auto-snapshot, `me0` alarm, LLDP, `--dry-run`) |
+| `console_recovery.py` | Automated serial console root/admin password recovery (POSIX `termios` + Windows `pyserial`; supports both EX `FreeBSD/armv6 U-Boot loader` `Ctrl-C -> 5 -> 2` and legacy `Space -> boot -s -> recovery`) |
 | `transfer.py` | Unified HTTP + SCP staging (`UnifiedFirmwareServer`), `/tmp` tmpfs vs `/var/tmp` selection, CLI target & filename sanitization |
 | `inventory.py` | Subnet/host SSH discovery, `site-inventory.json` load/save, credential handling |
 | `topology.py` | LLDP topology graph, leaf-first wave calculation, ancestor hold propagation (`mark_ancestor_holds`) |
@@ -23,7 +25,7 @@ All production code lives under `src/junos_upgrader/`:
 | `models.py` | Dataclasses (`SwitchRecord`, `SwitchState`, `PlatformPolicy`, `HopSpec`, `CheckResult`) & safe path segment validation |
 | `web_ui.py` | Optional local status dashboard |
 
-Tests live under `tests/` (`test_orchestrator.py`, `test_bug_regressions.py`, `test_core_fixes.py`, `test_device_and_transfer.py`, `test_opsec_hygiene.py`, `test_packages_and_fetcher.py`, `test_planner_and_inventory.py`, `test_topology_and_triage.py`, `test_improvements.py`, `test_live_lab.py`). Lab topologies live under `lab/` (`lab/vjunos-smoke.clab.yml`, `lab/vqfx18-smoke.clab.yml`).
+Tests live under `tests/` (`test_orchestrator.py`, `test_bug_regressions.py`, `test_cli_and_client_coverage.py`, `test_console_recovery.py`, `test_hardening_and_clock.py`, `test_core_fixes.py`, `test_device_and_transfer.py`, `test_opsec_hygiene.py`, `test_packages_and_fetcher.py`, `test_planner_and_inventory.py`, `test_topology_and_triage.py`, `test_improvements.py`, `test_live_lab.py`). Windows helper scripts live at the repo root (`setup-windows.ps1`, `recover-switch.ps1`). Lab topologies live under `lab/` (`lab/vjunos-smoke.clab.yml`, `lab/vqfx18-smoke.clab.yml`).
 
 ## 3. Environment Setup & Verification Commands
 Install editable package with dev dependencies:
@@ -40,8 +42,10 @@ python3 -m venv .venv
 # 2. Coverage check on modified modules
 .venv/bin/pytest -q --cov=junos_upgrader --cov-report=term-missing
 
-# 3. Linter (ruff rules: E4, E7, E9, F, I, BLE, PYI; line-length 100)
-.venv/bin/ruff check src tests
+# 3. Linter, Formatter & Static Security (matches .github/workflows/ci.yml & security.yml)
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+bandit -r src/junos_upgrader -ll -ii
 ```
 
 ## 4. Non-Negotiable Safety Invariants
