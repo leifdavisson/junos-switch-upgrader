@@ -248,6 +248,9 @@ def build_shopping_list(
     return items
 
 
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _update_manifest_checksum(
     releases_path: Path,
     expected_arch: str,
@@ -260,7 +263,9 @@ def _update_manifest_checksum(
 
     Never downgrades an existing hop target_version to an older release within the same train.
     """
-    raw: dict[str, Any] = yaml.safe_load(releases_path.read_text(encoding="utf-8"))
+    raw: dict[str, Any] = yaml.load(
+        releases_path.read_text(encoding="utf-8"), Loader=_YAML_SAFE_LOADER
+    )  # nosec B506
     if not isinstance(raw, dict):
         return False
     updated = False
@@ -665,7 +670,9 @@ def generate_bleeding_edge_manifest(
     max_train_gap: int = 4,
 ) -> dict[str, Any]:
     """Build a non-JTAC bleeding-edge manifest from local .tgz images newer than JTAC baseline."""
-    raw: dict[str, Any] = yaml.safe_load(base_releases_path.read_text(encoding="utf-8"))
+    raw: dict[str, Any] = yaml.load(
+        base_releases_path.read_text(encoding="utf-8"), Loader=_YAML_SAFE_LOADER
+    )  # nosec B506
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid base release manifest: {base_releases_path}")
 

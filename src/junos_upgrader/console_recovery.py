@@ -73,7 +73,12 @@ class PosixSerialTransport:
         return chunk.replace(b"\x00", b"").decode("utf-8", errors="replace")
 
     def write(self, data: bytes) -> None:
-        os.write(self._fd, data)
+        if len(data) <= 2:
+            os.write(self._fd, data)
+            return
+        for idx in range(len(data)):
+            os.write(self._fd, data[idx : idx + 1])
+            time.sleep(0.008)
 
     def flush_input(self) -> None:
         if _termios is not None:
@@ -109,8 +114,14 @@ class PySerialTransport:
         return chunk.replace(b"\x00", b"").decode("utf-8", errors="replace")
 
     def write(self, data: bytes) -> None:
-        self._ser.write(data)
-        self._ser.flush()
+        if len(data) <= 2:
+            self._ser.write(data)
+            self._ser.flush()
+            return
+        for idx in range(len(data)):
+            self._ser.write(data[idx : idx + 1])
+            self._ser.flush()
+            time.sleep(0.008)
 
     def flush_input(self) -> None:
         self._ser.reset_input_buffer()
@@ -145,7 +156,7 @@ class RecoveryOptions:
     me0_ip: str | None = None
     reboot_after: bool = True
     boot_timeout_seconds: float = 300.0
-    cli_timeout_seconds: float = 240.0
+    cli_timeout_seconds: float = 360.0
     commit_timeout_seconds: float = 120.0
     log_path: Path | None = None
     status_cb: Callable[[str], None] | None = None
@@ -177,6 +188,7 @@ def _send_and_expect(
     log_fn: Callable[[str], None],
     secret: str,
 ) -> tuple[bool, str]:
+    time.sleep(0.15)
     transport.write((command + "\r").encode("utf-8"))
     out = ""
     deadline = time.monotonic() + timeout
@@ -234,7 +246,6 @@ def recover_junos_password(
         buf = ""
         boot_deadline = time.monotonic() + opts.boot_timeout_seconds
         cli_deadline = boot_deadline + opts.cli_timeout_seconds
-        saw_recovery_banner = False
 
         while True:
             now = time.monotonic()
@@ -310,13 +321,7 @@ def recover_junos_password(
                     _emit("Entered single-user prompt — running `recovery`...")
 
             elif stage == "WAIT_RECOVERY_CLI":
-                if (
-                    "starting cli" in lower
-                    or "to reset the root password" in lower
-                    or "performing recovery" in lower
-                ):
-                    saw_recovery_banner = True
-                if saw_recovery_banner and _CLI_OPER_PROMPT_RE.search(buf[-250:]):
+                if _CLI_OPER_PROMPT_RE.search(buf[-250:]):
                     _emit("Recovery CLI prompt ready — applying configuration...")
                     break
 
@@ -358,13 +363,27 @@ def recover_junos_password(
                 ]
             )
         if opts.me0_dhcp:
-            steps.append(("set interfaces me0 unit 0 family inet dhcp", _CLI_CFG_PROMPT_RE))
+            steps.extend(
+                [
+                    ("delete chassis auto-image-upgrade", _CLI_CFG_PROMPT_RE),
+                    ("delete interfaces vme", _CLI_CFG_PROMPT_RE),
+                    ("delete interfaces me0 unit 0 family inet address", _CLI_CFG_PROMPT_RE),
+                    ("set interfaces me0 unit 0 family inet dhcp", _CLI_CFG_PROMPT_RE),
+                    ("set system services ssh", _CLI_CFG_PROMPT_RE),
+                ]
+            )
         elif clean_me0_ip:
-            steps.append(
-                (
-                    f"set interfaces me0 unit 0 family inet address {clean_me0_ip}",
-                    _CLI_CFG_PROMPT_RE,
-                )
+            steps.extend(
+                [
+                    ("delete chassis auto-image-upgrade", _CLI_CFG_PROMPT_RE),
+                    ("delete interfaces vme", _CLI_CFG_PROMPT_RE),
+                    ("delete interfaces me0 unit 0 family inet dhcp", _CLI_CFG_PROMPT_RE),
+                    (
+                        f"set interfaces me0 unit 0 family inet address {clean_me0_ip}",
+                        _CLI_CFG_PROMPT_RE,
+                    ),
+                    ("set system services ssh", _CLI_CFG_PROMPT_RE),
+                ]
             )
 
         for cmd, pat in steps:

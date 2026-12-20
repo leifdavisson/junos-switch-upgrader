@@ -1945,7 +1945,7 @@ def upgrade_cmd(
 )
 @click.option(
     "--cli-timeout",
-    default=240,
+    default=360,
     show_default=True,
     type=int,
     help="Seconds to wait for the Junos recovery CLI prompt.",

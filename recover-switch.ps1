@@ -26,7 +26,7 @@ param(
     [string]$Me0Ip = "",
     [switch]$NoReboot,
     [int]$BootTimeout = 300,
-    [int]$CliTimeout = 240
+    [int]$CliTimeout = 360
 )
 
 Set-StrictMode -Version Latest

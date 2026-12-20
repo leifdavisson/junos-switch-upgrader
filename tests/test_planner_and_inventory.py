@@ -346,3 +346,16 @@ def test_scaffold_firmware_repo(tmp_path: Path) -> None:
         tmp_path / "switch-firmware" / "firmware" / "juniper" / "ex4300-48mp" / "23.4R2-S8"
     ).is_dir()
     assert (tmp_path / "switch-firmware" / "deliverables" / "configs").is_dir()
+
+
+def test_load_release_catalog_repeated_safe_loads() -> None:
+    """Repeated YAML catalog loads must use CSafeLoader when available and never crash."""
+    import yaml
+
+    from junos_upgrader.planner import _YAML_SAFE_LOADER
+
+    if hasattr(yaml, "CSafeLoader"):
+        assert _YAML_SAFE_LOADER is yaml.CSafeLoader
+    for _ in range(50):
+        _, policies, _ = load_release_catalog(RELEASES_YML)
+        assert len(policies) >= 5
