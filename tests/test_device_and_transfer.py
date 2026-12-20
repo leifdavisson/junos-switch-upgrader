@@ -642,11 +642,13 @@ def test_load_credentials_and_repr_redaction(
     assert "s3cr3t-value" not in repr(tr)
 
 
-def test_netmiko_connect_lifecycle_no_timeout_doubling_and_cleanup() -> None:
+def test_netmiko_connect_lifecycle_no_timeout_doubling_and_cleanup(tmp_path: Path) -> None:
     from netmiko import NetmikoTimeoutException
     from paramiko import SSHException
 
-    c1 = CredentialSet(username="keyuser", password="", key_file="/tmp/bad_key")
+    bad_key_path = tmp_path / "bad_key"
+    bad_key_path.write_text("not-a-valid-key\n", encoding="utf-8")
+    c1 = CredentialSet(username="keyuser", password="", key_file=str(bad_key_path))
     c2 = CredentialSet(username="pwuser", password="valid-password")
 
     # 1. NetmikoTimeoutException MUST NOT trigger legacy SSHException retry (no double timeout!)

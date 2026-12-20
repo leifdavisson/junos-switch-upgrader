@@ -150,11 +150,14 @@ def _parse_hops(raw_hops: Any, manifest_bleeding: bool = False) -> list[HopSpec]
     return parsed
 
 
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def load_release_catalog(
     manifest_path: Path,
 ) -> tuple[str, list[PlatformPolicy], list[dict[str, str]]]:
     """Load approved-releases.yml into ordered platform policies and exclusion rules."""
-    raw: Any = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    raw: Any = yaml.load(manifest_path.read_text(encoding="utf-8"), Loader=_YAML_SAFE_LOADER)  # nosec B506
     if not isinstance(raw, dict):
         raise ValueError(
             f"Invalid release manifest {manifest_path}: expected top-level YAML mapping."

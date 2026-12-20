@@ -256,8 +256,16 @@ class NetmikoJunosTransport:
                 params["ssh_strict"] = True
                 params["system_host_keys"] = True
             if cred.key_file:
-                params["use_keys"] = True
-                params["key_file"] = os.path.expanduser(cred.key_file)
+                expanded_key = os.path.expanduser(cred.key_file)
+                if Path(expanded_key).is_file():
+                    params["use_keys"] = True
+                    params["key_file"] = expanded_key
+                elif not cred.password:
+                    if last_err is None:
+                        last_err = FileNotFoundError(
+                            f"SSH key_file does not exist for '{cred.name}': {expanded_key}"
+                        )
+                    continue
             elif not cred.password:
                 params["allow_agent"] = True
             if cred.password:

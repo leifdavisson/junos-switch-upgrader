@@ -62,7 +62,15 @@ def test_ex3400_menu_recovery_with_admin_me0_dhcp_and_redaction(tmp_path: Path) 
         (secret + "\r").encode(): ["Retype new password:", "{linecard:0}[edit]\nroot# "],
         b"set system login user admin class super-user\r": ["{linecard:0}[edit]\nroot# "],
         b"set system login user admin authentication plain-text-password\r": ["New password:"],
+        b"delete chassis auto-image-upgrade\r": [
+            "warning: statement not found\n{linecard:0}[edit]\nroot# "
+        ],
+        b"delete interfaces vme\r": ["warning: statement not found\n{linecard:0}[edit]\nroot# "],
+        b"delete interfaces me0 unit 0 family inet address\r": [
+            "warning: statement not found\n{linecard:0}[edit]\nroot# "
+        ],
         b"set interfaces me0 unit 0 family inet dhcp\r": ["{linecard:0}[edit]\nroot# "],
+        b"set system services ssh\r": ["{linecard:0}[edit]\nroot# "],
         b"commit check\r": ["configuration check succeeds\n{linecard:0}[edit]\nroot# "],
         b"commit and-quit\r": ["commit complete\nExiting configuration mode\nroot@EX3400> "],
         b"exit\r": ["NOTE: Type 'exit' to restart the system.\n# "],
@@ -130,7 +138,11 @@ def test_legacy_loader_recovery_with_static_me0_ip_no_reboot() -> None:
         b"recovery\r": ["Performing recovery...\nStarting CLI ...\nroot> "],
         b"configure\r": ["root# "],
         b"set system root-authentication plain-text-password\r": ["New password:"],
+        b"delete chassis auto-image-upgrade\r": ["root# "],
+        b"delete interfaces vme\r": ["root# "],
+        b"delete interfaces me0 unit 0 family inet dhcp\r": ["root# "],
         b"set interfaces me0 unit 0 family inet address 192.0.2.10/24\r": ["root# "],
+        b"set system services ssh\r": ["root# "],
         b"commit check\r": ["configuration check succeeds\nroot# "],
         b"commit and-quit\r": ["commit complete\nroot> "],
     }
@@ -250,7 +262,11 @@ def test_cli_recover_password_command(monkeypatch: pytest.MonkeyPatch, tmp_path:
         b"set system root-authentication plain-text-password\r": ["New password:"],
         b"set system login user admin class super-user\r": ["root# "],
         b"set system login user admin authentication plain-text-password\r": ["New password:"],
+        b"delete chassis auto-image-upgrade\r": ["root# "],
+        b"delete interfaces vme\r": ["root# "],
+        b"delete interfaces me0 unit 0 family inet address\r": ["root# "],
         b"set interfaces me0 unit 0 family inet dhcp\r": ["root# "],
+        b"set system services ssh\r": ["root# "],
         b"commit check\r": ["configuration check succeeds\nroot# "],
         b"commit and-quit\r": ["commit complete\nroot> "],
         b"exit\r": ["Reboot the system? [y/n] "],
@@ -297,3 +313,52 @@ def test_cli_recover_password_command(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert secret not in result.output
     assert fake.closed is True
     assert b"y\r" in fake.writes
+
+
+def test_ex_menu_recovery_without_starting_cli_banner(tmp_path: Path) -> None:
+    """23.4R2-S8.13 boots directly to `{linecard:0}\\nroot> ` without a Starting CLI banner."""
+    secret = "BenchPass!99"
+    pw_bytes = (secret + "\r").encode()
+    initial = [
+        "FreeBSD/armv6 U-Boot loader, Revision 1.2\nAutoboot in 3 seconds... (press Ctrl-C to interrupt) "
+    ]
+    responses: dict[bytes, list[str]] = {
+        b"\x03": ["Main Menu\n5. [M]ore options\nChoice: "],
+        b"5": ["Options Menu\n2. Recovery mode - [C]LI\nChoice: "],
+        b"2": [
+            "Starting MGD\nmgd: error: database schema is out of date, rebuilding it\n{linecard:0}\nroot> "
+        ],
+        b"configure\r": ["root# "],
+        b"set system root-authentication plain-text-password\r": ["New password:"],
+        b"commit check\r": ["configuration check succeeds\nroot# "],
+        b"commit and-quit\r": ["commit complete\nroot> "],
+        b"exit\r": ["Reboot the system? [y/n] "],
+    }
+
+    class DirectPromptFakeSerial(FakeSerialTransport):
+        def __init__(self) -> None:
+            super().__init__(initial, responses)
+            self._pw_count = 0
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+            if data == pw_bytes:
+                self._pw_count += 1
+                self._queue.append("Retype new password:" if self._pw_count == 1 else "root# ")
+                return
+            if data in self._responses:
+                for chunk in self._responses[data]:
+                    self._queue.append(chunk)
+
+    fake = DirectPromptFakeSerial()
+    opts = RecoveryOptions(
+        new_password=secret,
+        admin_user=None,
+        boot_timeout_seconds=5.0,
+        cli_timeout_seconds=5.0,
+    )
+    assert opts.cli_timeout_seconds == 5.0
+    assert RecoveryOptions(new_password=secret).cli_timeout_seconds == 360.0
+    result = recover_junos_password(fake, opts)
+    assert result.success is True, result.message
+    assert result.rebooted is True
