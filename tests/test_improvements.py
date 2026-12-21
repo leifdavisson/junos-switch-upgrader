@@ -109,13 +109,13 @@ def test_two_phase_stage_then_upgrade_reuses_staged_package(tmp_path: Path) -> N
     )
     final = upgrade_single_switch(staged, pol, exclusions, policies, transport, up_opts)
     assert final.state == SwitchState.COMPLETED
-    assert final.current_version == "23.4R2-S8"
-    assert final.recovery_snapshot == "23.4R2-S8"
+    assert final.current_version == "23.4R2-S8.13"
+    assert final.recovery_snapshot == "23.4R2-S8.13"
     assert len(transport.scp_uploads) == 0
     assert final.hop_history[0]["transfer_mode"] == "pre-staged"
     assert "request system snapshot recovery" in transport.commands_executed
     # Post-upgrade recovery.txt reflects the updated current_version
-    assert "Version at Backup: 23.4R2-S8" in rec_file.read_text(encoding="utf-8")
+    assert "Version at Backup: 23.4R2-S8.13" in rec_file.read_text(encoding="utf-8")
 
 
 def test_fast_intermediate_delta_vs_full_hop_baseline(tmp_path: Path) -> None:
@@ -123,8 +123,8 @@ def test_fast_intermediate_delta_vs_full_hop_baseline(tmp_path: Path) -> None:
     pol = match_platform_policy("ex3400-48p", policies)
     assert pol is not None
 
-    # 2 hops: 22.2R3-S5 -> 23.2R2-S3 -> 23.4R2-S8
-    sw = _make_sw("IDF_FAST_01", "ex3400-48p", "22.2R3-S5")
+    # 2 hops: 18.1R3-S4.2 -> 21.4R3-S10.13 -> 23.4R2-S8.13
+    sw = _make_sw("IDF_FAST_01", "ex3400-48p", "18.1R3-S4.2")
     fw_dir = tmp_path / "firmware"
     checksums: dict[str, str] = {}
     for hop in pol.hops[-2:]:
@@ -137,7 +137,7 @@ def test_fast_intermediate_delta_vs_full_hop_baseline(tmp_path: Path) -> None:
         hostname=sw.hostname,
         model=sw.model,
         serial_number=sw.serial_number,
-        running_version="22.2R3-S5",
+        running_version="18.1R3-S4.2",
         fail_http_copy=True,
         checksums_by_filename=checksums,
     )
@@ -159,15 +159,17 @@ def test_fast_intermediate_delta_vs_full_hop_baseline(tmp_path: Path) -> None:
     res = upgrade_single_switch(sw, pol, exclusions, policies, transport, opts)
     assert res.state == SwitchState.COMPLETED
 
-    hop1_pre = tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_1_23.2R2-S3" / "pre"
+    hop1_pre = (
+        tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_1_21.4R3-S10.13" / "pre"
+    )
     hop1_post = (
-        tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_1_23.2R2-S3" / "post"
+        tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_1_21.4R3-S10.13" / "post"
     )
     hop2_post = (
-        tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_2_23.4R2-S8" / "post"
+        tmp_path / "evidence" / "SITE" / "FAST1" / "IDF_FAST_01" / "hop_2_23.4R2-S8.13" / "post"
     )
-    cfg_hop1_post = tmp_path / "configs" / "SITE" / "IDF_FAST_01" / "post" / "hop_1_23.2R2-S3"
-    cfg_hop2_post = tmp_path / "configs" / "SITE" / "IDF_FAST_01" / "post" / "hop_2_23.4R2-S8"
+    cfg_hop1_post = tmp_path / "configs" / "SITE" / "IDF_FAST_01" / "post" / "hop_1_21.4R3-S10.13"
+    cfg_hop2_post = tmp_path / "configs" / "SITE" / "IDF_FAST_01" / "post" / "hop_2_23.4R2-S8.13"
 
     # Hop 1 Pre & Final Post get full baseline (includes show_interfaces_extensive.txt); intermediate Hop 1 Post gets fast delta!
     assert (hop1_pre / "show_interfaces_extensive.txt").exists()
@@ -308,7 +310,7 @@ def test_create_latest_bleeding_edge_manifest_and_bumper(tmp_path: Path) -> None
     pol2300 = match_platform_policy("ex2300-c-12p", b_policies)
     assert pol2300 is not None
     assert pol2300.bleeding_edge is True
-    assert pol2300.jtac_baseline == "23.4R2-S8"
+    assert pol2300.jtac_baseline == "23.4R2-S8.13"
     assert pol2300.final_target == "25.2R2.12"
 
     # Bumper: live upgrade without accept_bleeding_edge=True must hard-stop!

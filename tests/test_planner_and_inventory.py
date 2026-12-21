@@ -68,7 +68,7 @@ def test_glob_platform_specificity_and_mgig_separation() -> None:
     assert ex2300 is not None
     assert ex2300.prefer_http_stream is True
     hops = compute_remaining_hops("23.4R2.13", ex2300)
-    assert [h.target_version for h in hops] == ["23.4R2-S8"]
+    assert [h.target_version for h in hops] == ["23.4R2-S8.13"]
 
     # Lowercase newer version must NEVER schedule a downgrade
     assert compute_remaining_hops("23.4r2-s9", ex2300) == []
@@ -97,13 +97,10 @@ def test_ex3400_ex4600_ex4100_and_ex4400_hop_sequences() -> None:
 
     ex3400_hops = compute_remaining_hops("18.1R3-S4.2", ex3400_pol)
     assert [h.train for h in ex3400_hops] == [
-        "20.2",
         "21.4",
-        "22.2",
-        "23.2",
-        "23.4R2-S8",
+        "23.4R2-S8.13",
     ]
-    assert ex3400_hops[1].install_options == ["no-validate"]
+    assert ex3400_hops[0].install_options == ["no-validate"]
 
     ex4600_hops = compute_remaining_hops("17.3R3-S4.2", ex4600_pol)
     assert [h.train for h in ex4600_hops] == ["18.2", "19.1", "19.4", "20.4", "21.4R3-S12"]

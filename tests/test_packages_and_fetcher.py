@@ -509,7 +509,7 @@ def test_build_shopping_list_deduplicates_by_arch_and_skips_unparseable_versions
     ]
     items = build_shopping_list(switches, policies, tmp_path / "fw")
     assert len(items) == 1
-    assert items[0].package_filename == "junos-arm-32-23.4R2-S8.tgz"
+    assert items[0].package_filename == "junos-arm-32-23.4R2-S8.13.tgz"
     assert items[0].switch_count == 3
 
     # portal_url properly URL-encodes portal_slug

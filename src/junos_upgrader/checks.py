@@ -1419,6 +1419,22 @@ def check_local_ssh_fallback(
             if active_user_auth:
                 fallback_users.append(username)
 
+    non_root_superusers = [u for u in fallback_users if u.lower() != "root"]
+    remote_defined = (
+        not system_deactivated
+        and not login_deactivated
+        and "remote" in user_classes
+        and "remote" not in deactivated_users
+    )
+    remote_deact_types = deactivated_user_auth_types.get("remote", set())
+    remote_deact_creds = deactivated_user_auth_methods.get("remote", set())
+    remote_active_creds = {
+        cred
+        for cred in user_auth_methods.get("remote", set())
+        if cred[0] not in remote_deact_types and cred not in remote_deact_creds
+    }
+    uncredentialed_remote_user = remote_defined and not bool(remote_active_creds)
+
     root_login_allow = (
         root_login_mode == "allow"
         and not system_deactivated
@@ -1430,6 +1446,8 @@ def check_local_ssh_fallback(
     details = {
         "aaa_methods": aaa_methods,
         "fallback_users": fallback_users,
+        "non_root_superusers": non_root_superusers,
+        "uncredentialed_remote_user": uncredentialed_remote_user,
         "root_login_allow": root_login_allow,
     }
 

@@ -49,8 +49,11 @@ def _iter_public_files() -> list[Path]:
         REPO_ROOT / "pyproject.toml",
         REPO_ROOT / ".gitignore",
         REPO_ROOT / "README.md",
+        REPO_ROOT / "SECRETS.md",
         REPO_ROOT / "setup-windows.ps1",
         REPO_ROOT / "recover-switch.ps1",
+        REPO_ROOT / "prepare-campus-auth.ps1",
+        REPO_ROOT / "prepare-campus-auth.sh",
         REPO_ROOT / "credentials.example.json",
     ]
     manifests_dir = REPO_ROOT / "manifests"

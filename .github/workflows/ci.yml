@@ -68,7 +68,7 @@ jobs:
       - name: Parse PowerShell AST
         shell: pwsh
         run: |
-          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1")) {
+          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1", "prepare-campus-auth.ps1")) {
             $errors = $null
             $tokens = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile(
@@ -88,7 +88,7 @@ jobs:
         run: |
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
-          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1")) {
+          foreach ($psFile in @("setup-windows.ps1", "recover-switch.ps1", "prepare-campus-auth.ps1")) {
             $findings = Invoke-ScriptAnalyzer -Path $psFile -Severity Error
             if ($findings) {
               $findings | Format-Table -AutoSize

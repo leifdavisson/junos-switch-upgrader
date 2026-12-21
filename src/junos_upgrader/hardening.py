@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from junos_upgrader.checks import check_local_ssh_fallback
 from junos_upgrader.junos_client import SwitchTransport
 
 _HOSTNAME_RE = re.compile(
@@ -48,6 +50,7 @@ class BaselineHardeningOptions:
     ntp_servers: list[str] = field(default_factory=list)
     set_ntp_boot_server: bool = True
     harden_ssh: bool = True
+    remove_radius: bool = False
     disable_jweb: bool = False
     clean_debug_traceoptions: bool = True
     syslog_archive: bool = True
@@ -56,11 +59,20 @@ class BaselineHardeningOptions:
     ignore_me0_alarm: bool = False
     enable_lldp: bool = True
     save_rescue: bool = True
+    commit_confirmed_minutes: int = 3
     dry_run: bool = False
 
 
-def build_hardening_commands(opts: BaselineHardeningOptions) -> list[str]:
+def build_hardening_commands(
+    opts: BaselineHardeningOptions,
+    *,
+    delete_uncredentialed_remote_user: bool = False,
+) -> list[str]:
     """Validate options and build the ordered list of Junos configuration `set`/`delete` commands."""
+    if not (1 <= opts.commit_confirmed_minutes <= 60):
+        raise ValueError(
+            f"Invalid commit_confirmed_minutes {opts.commit_confirmed_minutes}: must be 1..60."
+        )
     cmds: list[str] = []
 
     if opts.dns_servers:
@@ -78,6 +90,17 @@ def build_hardening_commands(opts: BaselineHardeningOptions) -> list[str]:
         for idx, srv in enumerate(validated_ntp):
             suffix = " prefer" if idx == 0 else ""
             cmds.append(f"set system ntp server {srv}{suffix}")
+
+    if opts.remove_radius:
+        cmds.extend(
+            [
+                "delete system radius-server",
+                "delete system authentication-order",
+                "set system authentication-order password",
+            ]
+        )
+        if delete_uncredentialed_remote_user:
+            cmds.append("delete system login user remote")
 
     if opts.harden_ssh:
         cmds.extend(
@@ -117,9 +140,14 @@ def build_hardening_commands(opts: BaselineHardeningOptions) -> list[str]:
 def apply_baseline_hardening(
     transport: SwitchTransport,
     opts: BaselineHardeningOptions,
+    *,
+    verify_login_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> tuple[bool, str, list[str]]:
     """Apply validated baseline hardening commands via `configure exclusive` + `commit check`.
 
+    When `harden_ssh` or `remove_radius` is enabled, verifies an active non-root local
+    `class super-user` with password or SSH key exists before mutating authentication, and
+    uses `commit confirmed` + `verify_login_fn` (when provided) before confirming the commit.
     In `dry_run=True` mode, runs `commit check` and always rolls back (`rollback 0`) without committing.
     """
     commands = build_hardening_commands(opts)
@@ -133,6 +161,26 @@ def apply_baseline_hardening(
             "Transport does not expose an active Junos configuration session.",
             commands,
         )
+
+    mutates_auth = opts.harden_ssh or opts.remove_radius
+    if mutates_auth:
+        cfg_text = transport.run_command(
+            "show configuration | display set | no-more", read_timeout=60
+        )
+        auth_chk = check_local_ssh_fallback(cfg_text)
+        non_root_supers = list((auth_chk.details or {}).get("non_root_superusers", []))
+        if not non_root_supers:
+            return (
+                False,
+                "Refusing to disable root SSH or remove RADIUS: no active non-root local "
+                "`class super-user` with password or SSH key exists on this switch. "
+                "Run `precheck --fix --create-fallback-user <user>` and verify login first.",
+                [],
+            )
+        del_remote = bool(
+            opts.remove_radius and (auth_chk.details or {}).get("uncredentialed_remote_user", False)
+        )
+        commands = build_hardening_commands(opts, delete_uncredentialed_remote_user=del_remote)
 
     try:
         conn.config_mode(config_command="configure exclusive")
@@ -154,14 +202,56 @@ def apply_baseline_hardening(
                 commands,
             )
 
-        commit_out = str(
-            conn.send_command(
-                'commit comment "junos-upgrader: post-upgrade baseline hardening"',
-                expect_string=r"#\s*$",
-                read_timeout=120,
+        if mutates_auth and verify_login_fn is not None:
+            confirmed_cmd = (
+                f"commit confirmed {opts.commit_confirmed_minutes} "
+                'comment "junos-upgrader: auth hardening (pending live SSH verification)"'
             )
-        )
-        conn.exit_config_mode()
+            confirmed_out = str(
+                conn.send_command(confirmed_cmd, expect_string=r"#\s*$", read_timeout=120)
+            )
+            conn.exit_config_mode()
+            if "commit complete" not in confirmed_out.lower() or "error:" in confirmed_out.lower():
+                return False, f"commit confirmed failed: {confirmed_out.strip()}", commands
+
+            v_ok, v_msg = verify_login_fn()
+            if not v_ok:
+                try:
+                    conn.config_mode(config_command="configure exclusive")
+                    conn.send_command("rollback 1", expect_string=r"#\s*$", read_timeout=30)
+                    conn.send_command(
+                        'commit comment "junos-upgrader: revert unverified auth hardening"',
+                        expect_string=r"#\s*$",
+                        read_timeout=120,
+                    )
+                    conn.exit_config_mode()
+                except Exception:  # noqa: BLE001
+                    pass
+                return (
+                    False,
+                    f"Post-commit fresh SSH login verification failed ({v_msg}); rolled back automatically.",
+                    commands,
+                )
+
+            conn.config_mode(config_command="configure exclusive")
+            commit_out = str(
+                conn.send_command(
+                    'commit comment "junos-upgrader: post-upgrade baseline hardening (SSH verified)"',
+                    expect_string=r"#\s*$",
+                    read_timeout=120,
+                )
+            )
+            conn.exit_config_mode()
+        else:
+            commit_out = str(
+                conn.send_command(
+                    'commit comment "junos-upgrader: post-upgrade baseline hardening"',
+                    expect_string=r"#\s*$",
+                    read_timeout=120,
+                )
+            )
+            conn.exit_config_mode()
+
         if "commit complete" not in commit_out.lower() or "error:" in commit_out.lower():
             return False, f"commit failed: {commit_out.strip()}", commands
 
@@ -171,6 +261,11 @@ def apply_baseline_hardening(
         return (
             True,
             f"Committed {len(commands)} baseline hardening command(s)"
+            + (
+                " (fresh SSH login verified)"
+                if (mutates_auth and verify_login_fn is not None)
+                else ""
+            )
             + (" and saved rescue config." if opts.save_rescue else "."),
             commands,
         )

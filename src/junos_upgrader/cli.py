@@ -1093,6 +1093,12 @@ def plan_cmd(
     help="Path to OpenSSH public key (.pub) for --create-fallback-user (if omitted, prompts for hidden password or uses JUNOS_FALLBACK_PASSWORD)",
 )
 @click.option(
+    "--fallback-password-stdin",
+    is_flag=True,
+    default=False,
+    help="Read password for --create-fallback-user from stdin (single line, no terminal echo).",
+)
+@click.option(
     "-y",
     "--yes",
     "assume_yes",
@@ -1123,6 +1129,7 @@ def precheck_cmd(
     purge_previous_pkg: bool,
     create_fallback_user: str | None,
     fallback_ssh_key: Path | None,
+    fallback_password_stdin: bool,
     assume_yes: bool,
 ) -> None:
     """Run live pre-upgrade health/FS triage, landmine scan, and recovery.txt export (read-only by default; use --fix for safe remediation)."""
@@ -1132,6 +1139,12 @@ def precheck_cmd(
         raise click.ClickException("--create-fallback-user requires --fix.")
     if fallback_ssh_key and not create_fallback_user:
         raise click.ClickException("--fallback-ssh-key requires --create-fallback-user.")
+    if fallback_password_stdin and not create_fallback_user:
+        raise click.ClickException("--fallback-password-stdin requires --create-fallback-user.")
+    if fallback_password_stdin and password_stdin:
+        raise click.ClickException(
+            "Cannot combine --password-stdin and --fallback-password-stdin on stdin simultaneously."
+        )
 
     clean_fb_user: str | None = None
     fb_password: str | None = None
@@ -1148,7 +1161,13 @@ def precheck_cmd(
                 fb_ssh_key_text = raw_pub
             except (OSError, ValueError) as exc:
                 raise click.ClickException(f"Invalid --fallback-ssh-key: {exc}") from exc
-        else:
+        if fallback_password_stdin:
+            fb_password = sys.stdin.readline().rstrip("\r\n")
+            if not fb_password or any(ch in fb_password for ch in ("\r", "\n")):
+                raise click.ClickException(
+                    "Fallback user password from stdin must be non-empty and single-line."
+                )
+        elif fallback_ssh_key is None:
             env_pw = os.environ.get("JUNOS_FALLBACK_PASSWORD")
             if env_pw:
                 fb_password = env_pw
@@ -1292,7 +1311,19 @@ def precheck_cmd(
                 and not identity_failed
                 and sw.state not in (SwitchState.REPLACE_RECOMMENDED, SwitchState.COMPLETED)
             ):
-                needs_fb = any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
+                fb_chk = next((c for c in checks if c.name == "local_ssh_fallback"), None)
+                non_root_supers = (
+                    list(fb_chk.details.get("non_root_superusers", []))
+                    if (fb_chk and fb_chk.details)
+                    else []
+                )
+                if clean_fb_user:
+                    needs_fb = (
+                        any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
+                        or clean_fb_user not in non_root_supers
+                    )
+                else:
+                    needs_fb = any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
                 needs_clock = any(c.name == "system_clock_skew" and not c.passed for c in checks)
                 commit_clean = not any(
                     c.name == "clean_commit_state" and not c.passed for c in checks
@@ -2076,6 +2107,15 @@ def recover_password_cmd(
     help="Enforce SSHv2, root-login deny, connection-limit 10, rate-limit 5.",
 )
 @click.option(
+    "--remove-radius",
+    is_flag=True,
+    default=False,
+    help=(
+        "Delete `system radius-server`, set `authentication-order password`, and remove "
+        "uncredentialed `remote` template user (gated by verified non-root super-user + fresh SSH check)."
+    ),
+)
+@click.option(
     "--disable-jweb",
     is_flag=True,
     default=False,
@@ -2136,6 +2176,7 @@ def harden_cmd(
     ntp_servers: tuple[str, ...],
     syslog_hosts: tuple[str, ...],
     harden_ssh: bool,
+    remove_radius: bool,
     disable_jweb: bool,
     clean_debug_traceoptions: bool,
     syslog_archive: bool,
@@ -2156,6 +2197,7 @@ def harden_cmd(
         dns_servers=list(dns_servers),
         ntp_servers=list(ntp_servers),
         harden_ssh=harden_ssh,
+        remove_radius=remove_radius,
         disable_jweb=disable_jweb,
         clean_debug_traceoptions=clean_debug_traceoptions,
         syslog_archive=syslog_archive,
@@ -2193,9 +2235,33 @@ def harden_cmd(
     for sw in targets:
         _progress_status(f"[{sw.hostname}] Applying baseline hardening ({sw.management_ip})...")
         transport = factory(sw)
+
+        def _verify_fresh_ssh(
+            target_sw: SwitchRecord = sw,
+            primary_transport: Any = transport,
+        ) -> tuple[bool, str]:
+            probe = factory(target_sw)
+            if probe is primary_transport:
+                return True, "singleton mock transport verified"
+            try:
+                probe.connect()
+                ver_out = probe.run_command("show version", read_timeout=30)
+                if not ver_out or "error:" in ver_out.lower():
+                    return False, "empty or error response from `show version`"
+                return True, "fresh SSH login verified"
+            except Exception as verify_exc:  # noqa: BLE001
+                return False, str(verify_exc)
+            finally:
+                probe.disconnect()
+
+        verify_cb = _verify_fresh_ssh if ((harden_ssh or remove_radius) and not dry_run) else None
         try:
             transport.connect()
-            ok, msg, _ = apply_baseline_hardening(transport, opts)
+            ok, msg, _ = apply_baseline_hardening(
+                transport,
+                opts,
+                verify_login_fn=verify_cb,
+            )
         except Exception as exc:  # noqa: BLE001
             ok = False
             msg = str(exc)

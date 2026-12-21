@@ -439,7 +439,11 @@ def test_unified_firmware_server_security_token_head_traversal_and_ui_acl(tmp_pa
     outside = tmp_path / "outside.tgz"
     outside.write_bytes(b"\x1f\x8b" + b"outside")
     symlink_pkg = fw_dir / "escape.tgz"
-    os.symlink(outside, symlink_pkg)
+    try:
+        os.symlink(outside, symlink_pkg)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
 
     with UnifiedFirmwareServer(
         firmware_dir=fw_dir,
@@ -538,9 +542,14 @@ def test_transfer_validation_scp_fallback_and_cleanup(tmp_path: Path) -> None:
     fw_dir.mkdir()
     outside = tmp_path / hop.package_filename
     create_valid_tgz(outside)
-    os.symlink(outside, fw_dir / hop.package_filename)
-    assert resolve_local_firmware_file(fw_dir, pol, hop) is None
-    (fw_dir / hop.package_filename).unlink()
+    try:
+        os.symlink(outside, fw_dir / hop.package_filename)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+    else:
+        assert resolve_local_firmware_file(fw_dir, pol, hop) is None
+        (fw_dir / hop.package_filename).unlink()
 
     # Valid local file
     local_pkg = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
@@ -660,7 +669,7 @@ def test_netmiko_connect_lifecycle_no_timeout_doubling_and_cleanup(tmp_path: Pat
             tr_to.connect()
         assert mock_ch.call_count == 1
 
-    # 2. Bad key SSHException falls through to password credential #2; screen setup runs cleanly
+    # 2. Bad existing key SSHException falls through to password credential #2; screen setup runs cleanly
     fake_conn = MagicMock()
     tr_fb = NetmikoJunosTransport(host="192.0.2.10", credentials=[c1, c2])
     with patch(
@@ -670,6 +679,19 @@ def test_netmiko_connect_lifecycle_no_timeout_doubling_and_cleanup(tmp_path: Pat
         tr_fb.connect()
         assert tr_fb.connected_username == "pwuser"
         assert mock_ch.call_count == 3
+
+    # 2b. Missing key_file (no password) is skipped without calling ConnectHandler, falling through to c2
+    c_missing = CredentialSet(
+        name="missing-key",
+        username="keyuser",
+        password="",
+        key_file=str(tmp_path / "missing_id_ed25519"),
+    )
+    tr_missing = NetmikoJunosTransport(host="192.0.2.10", credentials=[c_missing, c2])
+    with patch("netmiko.ConnectHandler", return_value=MagicMock()) as mock_ch_missing:
+        tr_missing.connect()
+        assert tr_missing.connected_username == "pwuser"
+        assert mock_ch_missing.call_count == 1
 
     # 3. Failure in `set cli screen-length 0` disconnects `_conn` (no connection leak!)
     broken_cli_conn = MagicMock()
@@ -815,22 +837,22 @@ def test_orchestrator_replans_when_live_switch_is_older_than_manifest(tmp_path: 
         checksums[hop.package_filename] = md5_hex
 
     # Manifest mistakenly thinks switch is on 23.2R2-S3 (1 hop away),
-    # but live switch is actually on 21.4R3-S12 (3 hops away: 22.2 -> 23.2 -> 23.4)!
+    # but live switch is actually on 18.1R3-S4.2 (2 hops away: 21.4 -> 23.4)!
     sw = _sw("STALE_OLDER_SW", version="23.2R2-S3")
     tr = FakeJunosTransport(
         sw.hostname,
         sw.model,
         sw.serial_number,
-        running_version="21.4R3-S12",
+        running_version="18.1R3-S4.2",
         fail_http_copy=True,
         checksums_by_filename=checksums,
     )
     opts = _fast_opts(base_url, tmp_path, fw_dir)
     res = upgrade_single_switch(sw, pol, exclusions, policies, tr, opts)
     assert res.state == SwitchState.COMPLETED
-    assert res.current_version == "23.4R2-S8"
-    # Must NOT have jumped directly from 21.2 to 23.4! Must have executed 22.2 -> 23.2 -> 23.4!
-    assert [h["hop"] for h in res.hop_history] == ["22.2R3-S5", "23.2R2-S3", "23.4R2-S8"]
+    assert res.current_version == "23.4R2-S8.13"
+    # Must NOT have jumped directly from 18.1 to 23.4! Must have executed 21.4 -> 23.4!
+    assert [h["hop"] for h in res.hop_history] == ["21.4R3-S10.13", "23.4R2-S8.13"]
 
 
 def test_stage_only_http_stream_preserves_phase2_cleanup_on_ex2300(tmp_path: Path) -> None:
@@ -955,9 +977,9 @@ def test_snapshot_exception_does_not_flip_completed_to_failed_and_dry_run_is_iso
     assert not dry_manifest.exists()
 
     # 3. Direct upgrade_single_switch on already-current switch transitions cleanly to COMPLETED
-    sw_done = _sw("ALREADY_CURRENT", version="23.4R2-S8")
+    sw_done = _sw("ALREADY_CURRENT", version="23.4R2-S8.13")
     tr_unused = FakeJunosTransport(
-        sw_done.hostname, sw_done.model, sw_done.serial_number, "23.4R2-S8"
+        sw_done.hostname, sw_done.model, sw_done.serial_number, "23.4R2-S8.13"
     )
     res_done = upgrade_single_switch(
         sw_done, pol, exclusions, policies, tr_unused, _fast_opts(base_url, tmp_path, fw_dir)
@@ -1068,42 +1090,43 @@ def test_verifier_regressions_proceed_no_space_stale_hop_replan_and_ip_normaliza
     assert pol is not None
 
     fw_dir = tmp_path / "fw_stale_rn"
-    # Case A: Switch is ALREADY on final target 23.4R2-S8, manifest had stale 22.2R3-S5,
-    # and require_release_notes=True (stale hop 23.2R2-S3 has release_notes_reviewed=False!).
-    sw_done = _sw("STALE_ALREADY_DONE", version="22.2R3-S5")
+    # Case A: Switch is ALREADY on final target 23.4R2-S8.13, manifest had stale 18.1R3-S4.2,
+    # and require_release_notes=True (stale hop 21.4R3-S10.13 has release_notes_reviewed=False!).
+    pol.hops[0].release_notes_reviewed = False
+    sw_done = _sw("STALE_ALREADY_DONE", version="18.1R3-S4.2")
     tr_done = FakeJunosTransport(
-        sw_done.hostname, sw_done.model, sw_done.serial_number, running_version="23.4R2-S8"
+        sw_done.hostname, sw_done.model, sw_done.serial_number, running_version="23.4R2-S8.13"
     )
     opts_rn = _fast_opts(base_url, tmp_path, fw_dir, require_release_notes=True)
     res_done = upgrade_single_switch(sw_done, pol, exclusions, policies, tr_done, opts_rn)
     assert res_done.state == SwitchState.COMPLETED
-    assert res_done.current_version == "23.4R2-S8"
+    assert res_done.current_version == "23.4R2-S8.13"
 
-    # Case B: Live switch is OLDER (21.4R3-S12) than manifest (23.2R2-S3); stale hop 23.4R2-S8 has
-    # release_notes_reviewed=False, while true next hop 22.2R3-S5 IS reviewed & valid -> executes 22.2!
-    hop_22_2 = next(h for h in pol.hops if h.target_version == "22.2R3-S5")
+    # Case B: Live switch is OLDER (18.1R3-S4.2) than manifest (23.2R2-S3); stale hop 23.4R2-S8.13 has
+    # release_notes_reviewed=False, while true next hop 21.4R3-S10.13 IS reviewed & valid -> executes 21.4!
+    hop_21_4 = next(h for h in pol.hops if h.target_version == "21.4R3-S10.13")
     hop_23_4 = pol.hops[-1]
-    hop_22_2.release_notes_reviewed = True
+    hop_21_4.release_notes_reviewed = True
     hop_23_4.release_notes_reviewed = False
-    _, md5_22, _ = create_valid_tgz(
-        fw_dir / "juniper" / "ex3400" / hop_22_2.train / hop_22_2.package_filename
+    _, md5_21, _ = create_valid_tgz(
+        fw_dir / "juniper" / "ex3400" / hop_21_4.train / hop_21_4.package_filename
     )
-    hop_22_2.checksum = md5_22
+    hop_21_4.checksum = md5_21
 
     sw_older = _sw("STALE_OLDER_RN", version="23.2R2-S3")
     tr_older = FakeJunosTransport(
         sw_older.hostname,
         sw_older.model,
         sw_older.serial_number,
-        running_version="21.4R3-S12",
+        running_version="18.1R3-S4.2",
         fail_http_copy=True,
-        checksums_by_filename={hop_22_2.package_filename: md5_22},
+        checksums_by_filename={hop_21_4.package_filename: md5_21},
     )
     opts_one_hop = _fast_opts(base_url, tmp_path, fw_dir, require_release_notes=True, max_hops=1)
     res_older = upgrade_single_switch(sw_older, pol, exclusions, policies, tr_older, opts_one_hop)
     assert res_older.state == SwitchState.VALIDATED
-    assert res_older.current_version == "22.2R3-S5"
-    assert [h["hop"] for h in res_older.hop_history] == ["22.2R3-S5"]
+    assert res_older.current_version == "21.4R3-S10.13"
+    assert [h["hop"] for h in res_older.hop_history] == ["21.4R3-S10.13"]
 
     # Case C: Stale version + device-level hard-stop (VC) MUST still fail and NOT re-plan!
     sw_vc = _sw("STALE_VC_FAIL", version="22.2R3-S5")

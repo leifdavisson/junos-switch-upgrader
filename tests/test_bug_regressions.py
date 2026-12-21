@@ -296,9 +296,9 @@ def test_compute_remaining_hops_never_downgrades_newer_intratrain() -> None:
     _, policies, _ = load_release_catalog(RELEASES_YML)
     pol = match_platform_policy("ex3400-48p", policies)
     assert pol is not None
-    assert pol.final_target == "23.4R2-S8"
+    assert pol.final_target == "23.4R2-S8.13"
 
-    # Switch already on 23.4R2-S9 (> 23.4R2-S8) must return 0 hops, not downgrade!
+    # Switch already on 23.4R2-S9 (> 23.4R2-S8.13) must return 0 hops, not downgrade!
     assert compute_remaining_hops("23.4R2-S9", pol) == []
 
 
@@ -476,9 +476,9 @@ def test_lldp_multi_re_json_and_var_storage_and_live_version_refresh(tmp_path: P
     # Orchestrator skips already-installed hop when manifest current_version was stale
     base_url, _, exclusions = load_release_catalog(RELEASES_YML)
     sw_stale = _make_sw("ORCH_RESUME_SW", "ex3400-48p", "22.2R3-S5")
-    # Live switch is ALREADY at final target 23.4R2-S8!
+    # Live switch is ALREADY at final target 23.4R2-S8.13!
     tr_done = FakeJunosTransport(
-        "ORCH_RESUME_SW", "ex3400-48p", sw_stale.serial_number, "23.4R2-S8"
+        "ORCH_RESUME_SW", "ex3400-48p", sw_stale.serial_number, "23.4R2-S8.13"
     )
     opts = UpgradeOptions(
         firmware_base_url=base_url,
@@ -496,7 +496,7 @@ def test_lldp_multi_re_json_and_var_storage_and_live_version_refresh(tmp_path: P
     )
     res_done = upgrade_single_switch(sw_stale, pol, exclusions, policies, tr_done, opts)
     assert res_done.state == SwitchState.COMPLETED
-    assert res_done.current_version == "23.4R2-S8"
+    assert res_done.current_version == "23.4R2-S8.13"
     assert "request system reboot" not in tr_done.commands_executed
 
 
@@ -963,7 +963,7 @@ def test_aaa_only_ssh_gate_run_prechecks_and_orchestrator(tmp_path: Path) -> Non
         sw_upg_ok, pol, exclusions, policies, tr_upg_ok, _opts(stage_only=False, allow_aaa=True)
     )
     assert res_upg_ok.state == SwitchState.COMPLETED
-    assert res_upg_ok.current_version == "23.4R2-S8"
+    assert res_upg_ok.current_version == "23.4R2-S8.13"
     assert "request system reboot" in tr_upg_ok.commands_executed
 
 
@@ -984,6 +984,11 @@ def test_cli_allow_aaa_only_ssh_on_precheck_stage_and_upgrade(
     fw_dir = tmp_path / "fw"
     pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
     _, md5_hex, _ = create_valid_tgz(pkg_path, comment="arm-32")
+    rel_copy = tmp_path / "releases.yml"
+    rel_copy.write_text(
+        RELEASES_YML.read_text(encoding="utf-8").replace(hop.checksum, md5_hex),
+        encoding="utf-8",
+    )
 
     aaa_only_cfg = (
         "set system authentication-order [ radius password ]\n"
@@ -1029,7 +1034,7 @@ def test_cli_allow_aaa_only_ssh_on_precheck_stage_and_upgrade(
         "--manifest",
         str(manifest),
         "--releases",
-        str(RELEASES_YML),
+        str(rel_copy),
         "--firmware-dir",
         str(fw_dir),
         "--evidence-dir",
@@ -1056,7 +1061,7 @@ def test_cli_allow_aaa_only_ssh_on_precheck_stage_and_upgrade(
         "--manifest",
         str(manifest),
         "--releases",
-        str(RELEASES_YML),
+        str(rel_copy),
         "--firmware-dir",
         str(fw_dir),
         "--evidence-dir",
@@ -1088,7 +1093,7 @@ def test_cli_allow_aaa_only_ssh_on_precheck_stage_and_upgrade(
         "--manifest",
         str(manifest),
         "--releases",
-        str(RELEASES_YML),
+        str(rel_copy),
         "--firmware-dir",
         str(fw_dir),
         "--evidence-dir",
@@ -1511,7 +1516,12 @@ def test_precheck_fix_remediates_rescue_and_storage_and_preserves_staged_var_tmp
 
     fw_dir = tmp_path / "fw"
     pkg_path = fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename
-    create_valid_tgz(pkg_path, comment="arm-32")
+    _, md5_hex, _ = create_valid_tgz(pkg_path, comment="arm-32")
+    rel_copy = tmp_path / "releases.yml"
+    rel_copy.write_text(
+        RELEASES_YML.read_text(encoding="utf-8").replace(hop.checksum, md5_hex),
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(cli_mod, "load_credentials", lambda *a, **k: [])
     monkeypatch.setattr(
@@ -1553,7 +1563,7 @@ def test_precheck_fix_remediates_rescue_and_storage_and_preserves_staged_var_tmp
             "--manifest",
             str(manifest_1),
             "--releases",
-            str(RELEASES_YML),
+            str(rel_copy),
             "--firmware-dir",
             str(fw_dir),
             "--evidence-dir",
@@ -1608,7 +1618,7 @@ def test_precheck_fix_remediates_rescue_and_storage_and_preserves_staged_var_tmp
             "--manifest",
             str(manifest_2),
             "--releases",
-            str(RELEASES_YML),
+            str(rel_copy),
             "--firmware-dir",
             str(fw_dir),
             "--evidence-dir",
@@ -1756,8 +1766,15 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
     fw_dir = tmp_path / "fw"
     hop34 = pol_ex3400.hops[-1]
     hop44 = pol_ex4400.hops[-1]
-    create_valid_tgz(fw_dir / "juniper" / "ex3400" / hop34.train / hop34.package_filename, "arm-32")
+    _, md5_34, _ = create_valid_tgz(
+        fw_dir / "juniper" / "ex3400" / hop34.train / hop34.package_filename, "arm-32"
+    )
     create_valid_tgz(fw_dir / "juniper" / "ex4400" / hop44.train / hop44.package_filename, "x86-64")
+    rel_copy = tmp_path / "releases.yml"
+    rel_copy.write_text(
+        RELEASES_YML.read_text(encoding="utf-8").replace(hop34.checksum, md5_34),
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(cli_mod, "load_credentials", lambda *a, **k: [])
     monkeypatch.setattr(
@@ -1789,7 +1806,7 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
         "--manifest",
         str(manifest_1),
         "--releases",
-        str(RELEASES_YML),
+        str(rel_copy),
         "--firmware-dir",
         str(fw_dir),
         "--evidence-dir",
@@ -1840,7 +1857,7 @@ def test_precheck_fix_purge_previous_pkg_conditional_on_storage_and_platform(
             "--manifest",
             str(manifest_2),
             "--releases",
-            str(RELEASES_YML),
+            str(rel_copy),
             "--firmware-dir",
             str(fw_dir),
             "--evidence-dir",
@@ -1911,7 +1928,14 @@ def test_precheck_fix_with_aaa_only_ssh_gate_applies_safe_fixes_but_keeps_lockou
     hop = pol.hops[-1]
 
     fw_dir = tmp_path / "fw"
-    create_valid_tgz(fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename, "arm-32")
+    _, md5_hex, _ = create_valid_tgz(
+        fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename, "arm-32"
+    )
+    rel_copy = tmp_path / "releases.yml"
+    rel_copy.write_text(
+        RELEASES_YML.read_text(encoding="utf-8").replace(hop.checksum, md5_hex),
+        encoding="utf-8",
+    )
 
     aaa_only_cfg = (
         "set system authentication-order [ radius password ]\n"
@@ -1950,7 +1974,7 @@ def test_precheck_fix_with_aaa_only_ssh_gate_applies_safe_fixes_but_keeps_lockou
         "--manifest",
         str(manifest),
         "--releases",
-        str(RELEASES_YML),
+        str(rel_copy),
         "--firmware-dir",
         str(fw_dir),
         "--evidence-dir",
@@ -2009,6 +2033,7 @@ def test_precheck_fix_order_live_alarms_and_explicit_fallback_user_approval(
     )
     rel_copy = tmp_path / "approved-releases.yml"
     rel_text = RELEASES_YML.read_text(encoding="utf-8")
+    rel_text = rel_text.replace(hop.checksum, md5_hex)
     rel_text = rel_text.replace("REPLACE_WITH_JUNIPER_MD5", md5_hex)
     rel_text = rel_text.replace("release_notes_reviewed: false", "release_notes_reviewed: true")
     rel_copy.write_text(rel_text, encoding="utf-8")

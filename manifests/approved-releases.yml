@@ -5,7 +5,7 @@ platforms:
 - model_pattern: ex2300-*mp*
   vendor: juniper
   role_scope: access
-  final_target: 23.4R2-S8
+  final_target: 23.4R2-S8.13
   package_family: junos-arm-32
   expected_arch: arm-32
   prefer_http_stream: true
@@ -62,17 +62,17 @@ platforms:
     checksum: REPLACE_WITH_JUNIPER_MD5
     install_options: []
     release_notes_reviewed: false
-  - train: 23.4R2-S8
-    target_version: 23.4R2-S8
-    package_filename: junos-arm-32-23.4R2-S8.tgz
+  - train: 23.4R2-S8.13
+    target_version: 23.4R2-S8.13
+    package_filename: junos-arm-32-23.4R2-S8.13.tgz
     checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
+    checksum: 63051bef041c3d80109f16cc0ed2815f
     install_options: []
     release_notes_reviewed: false
 - model_pattern: ex2300*
   vendor: juniper
   role_scope: access
-  final_target: 23.4R2-S8
+  final_target: 23.4R2-S8.13
   package_family: junos-arm-32
   expected_arch: arm-32
   prefer_http_stream: true
@@ -113,17 +113,17 @@ platforms:
     checksum: REPLACE_WITH_JUNIPER_MD5
     install_options: []
     release_notes_reviewed: false
-  - train: 23.4R2-S8
-    target_version: 23.4R2-S8
-    package_filename: junos-arm-32-23.4R2-S8.tgz
+  - train: 23.4R2-S8.13
+    target_version: 23.4R2-S8.13
+    package_filename: junos-arm-32-23.4R2-S8.13.tgz
     checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
+    checksum: 63051bef041c3d80109f16cc0ed2815f
     install_options: []
     release_notes_reviewed: false
 - model_pattern: ex3400*
   vendor: juniper
   role_scope: access
-  final_target: 23.4R2-S8
+  final_target: 23.4R2-S8.13
   package_family: junos-arm-32
   expected_arch: arm-32
   prefer_http_stream: false
@@ -131,43 +131,22 @@ platforms:
   boot_timeout_seconds: 1200
   download_portal_slug: EX3400
   hops:
-  - train: '20.2'
-    target_version: 20.2R3-S9
-    package_filename: junos-arm-32-20.2R3-S9.tgz
-    checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
-    install_options: []
-    release_notes_reviewed: false
   - train: '21.4'
-    target_version: 21.4R3-S12
-    package_filename: junos-arm-32-21.4R3-S12.tgz
+    target_version: 21.4R3-S10.13
+    package_filename: junos-arm-32-21.4R3-S10.13.tgz
     checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
+    checksum: 009e5ab1a7deee303f34ce56ec7ebeb5
     install_options:
     - no-validate
-    release_notes_reviewed: false
+    release_notes_reviewed: true
     notes: Cross-BSD transition (<=21.1 to >=21.2 requires no-validate)
-  - train: '22.2'
-    target_version: 22.2R3-S5
-    package_filename: junos-arm-32-22.2R3-S5.tgz
+  - train: 23.4R2-S8.13
+    target_version: 23.4R2-S8.13
+    package_filename: junos-arm-32-23.4R2-S8.13.tgz
     checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
+    checksum: 63051bef041c3d80109f16cc0ed2815f
     install_options: []
-    release_notes_reviewed: false
-  - train: '23.2'
-    target_version: 23.2R2-S3
-    package_filename: junos-arm-32-23.2R2-S3.tgz
-    checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
-    install_options: []
-    release_notes_reviewed: false
-  - train: 23.4R2-S8
-    target_version: 23.4R2-S8
-    package_filename: junos-arm-32-23.4R2-S8.tgz
-    checksum_type: md5
-    checksum: REPLACE_WITH_JUNIPER_MD5
-    install_options: []
-    release_notes_reviewed: false
+    release_notes_reviewed: true
 - model_pattern: ex4100-*mp*
   vendor: juniper
   role_scope: access

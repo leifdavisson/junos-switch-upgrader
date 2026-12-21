@@ -740,7 +740,7 @@ def test_cli_precheck_identity_mismatch_skips_backup_and_refreshes_version(
     assert res_ok.exit_code == 0, res_ok.output
     reloaded = inv_mod.load_inventory(manifest)[0]
     assert reloaded.current_version == "23.2R2-S3"
-    assert reloaded.next_hop == "23.4R2-S8"
+    assert reloaded.next_hop == "23.4R2-S8.13"
     assert reloaded.state == SwitchState.READY
 
 

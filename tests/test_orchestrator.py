@@ -85,9 +85,9 @@ def test_ex3400_full_multihop_with_scp_fallback(tmp_path: Path) -> None:
 
     result = upgrade_single_switch(sw, pol, exclusions, policies, transport, opts)
     assert result.state == SwitchState.COMPLETED
-    assert result.current_version == "23.4R2-S8"
-    assert len(result.hop_history) == 5
-    assert len(transport.scp_uploads) == 5
+    assert result.current_version == "23.4R2-S8.13"
+    assert len(result.hop_history) == 2
+    assert len(transport.scp_uploads) == 2
     assert all(h["transfer_mode"] == "scp" for h in result.hop_history)
 
 
@@ -131,18 +131,20 @@ def test_ex2300_low_flash_uses_http_stream_no_copy_and_serves_real_tgz(tmp_path:
             assert body == pkg_path.read_bytes()
 
     assert result.state == SwitchState.COMPLETED
-    assert result.current_version == "23.4R2-S8"
+    assert result.current_version == "23.4R2-S8.13"
     assert result.hop_history[0]["transfer_mode"] == "http-stream"
 
 
 def test_placeholder_checksum_rejected_by_default_and_allowed_when_opted_in(tmp_path: Path) -> None:
     base_url, policies, exclusions = load_release_catalog(RELEASES_YML)
+    pol_4400 = match_platform_policy("ex4400-48p", policies)
+    assert pol_4400 is not None and "REPLACE" in pol_4400.hops[-1].checksum
+
     pol = match_platform_policy("ex3400-48p", policies)
     assert pol is not None
-
     fw_dir = tmp_path / "firmware"
     hop = pol.hops[-1]
-    assert "REPLACE" in hop.checksum
+    hop.checksum = "REPLACE_WITH_JUNIPER_MD5"
     create_valid_tgz(fw_dir / "juniper" / "ex3400" / hop.train / hop.package_filename)
 
     sw = _make_switch("PLACEHOLDER_SW", "ex3400-48p", "23.2R2-S3", ip="192.0.2.20")
