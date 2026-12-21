@@ -2945,3 +2945,104 @@ def test_routing_engine_cpu_distinguishes_cli_spike_daemon_bug_and_starvation(
     assert res_starve.passed is False
     assert res_starve.hard_stop is True
     assert res_starve.severity == "fail"
+
+
+def test_field_gotcha_guards_snap_cleanup_poe_port_diff_poe_mcu_and_jweb(
+    tmp_path: Path,
+) -> None:
+    """Verify 4 low-risk guards: snap.* fallback cleanup, per-port PoE diff, PoE MCU status, and J-Web warning."""
+    from junos_upgrader.checks import (
+        check_config_landmines,
+        evaluate_hardware_and_fs_triage,
+        run_postchecks,
+    )
+
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+
+    # 1a. Non-recovery `snap.*` fallback cleanup rescues a low-storage EX3400 without touching OAM recovery
+    sw_low = _make_sw("LOW_SNAP_SW", "ex3400-48p", "18.1R3-S4.2")
+    tr_low = FakeJunosTransport(
+        sw_low.hostname,
+        sw_low.model,
+        sw_low.serial_number,
+        sw_low.current_version,
+        free_storage_mb=220,
+        snapshot_delete_frees_mb=180,
+    )
+    verdict, triage_checks = evaluate_hardware_and_fs_triage(
+        tr_low,
+        sw_low,
+        pol,
+        tmp_path / "ev_snap",
+        tmp_path / "cfg_snap",
+        execute_cleanup=True,
+    )
+    assert verdict == TriageVerdict.ELIGIBLE
+    assert sw_low.free_storage_mb == 400
+    assert "request system snapshot delete snap.*" in tr_low.commands_executed
+    assert any(c.name == "storage_floor" and c.passed for c in triage_checks)
+
+    # 4a. Active `web-management` triggers a non-blocking `config_landmines` warning
+    lm_checks = check_config_landmines(
+        "set system services web-management https system-generated-certificate\n"
+    )
+    assert any(
+        c.name == "config_landmines"
+        and not c.passed
+        and not c.hard_stop
+        and "--disable-jweb" in c.message
+        for c in lm_checks
+    )
+
+    # 2a & 3a. Per-port PoE power drop (`legacy-pd` hint) + PoE MCU `DOWNLOAD_REQUIRED` vs `DEVICE_FAIL`
+    pre_base = {
+        "show version": "Junos: 21.4R3-S10.13\n",
+        "show system alarms": "No alarms currently active\n",
+        "show chassis alarms": "No alarms currently active\n",
+        "show interfaces terse": "ge-0/0/0 up up\n",
+        "show lldp neighbors": "",
+        "show spanning-tree bridge": "  Root ID : 32768.00:00:5e:00:53:01\n",
+        "show poe controller": (
+            "Controller  Maximum   Power         Guard    Management   Status\n"
+            "   0        740W      42.00W         0W     Class        AT_MODE\n"
+        ),
+        "show poe interface": (
+            "Interface    Admin       Oper    Pair/Mode  Max        Priority       Power          Class\n"
+            " ge-0/0/0    Enabled     Powered  2P/AT     30.0W      Low            12.4W           4\n"
+            " ge-0/0/4    Enabled     Powered  2P/AT     30.0W      Low             3.8W           1\n"
+        ),
+        "show configuration | display set | no-more": "set version 21.4R3-S10.13\n",
+    }
+    post_warn = dict(pre_base)
+    post_warn["show version"] = "Junos: 23.4R2-S8.13\n"
+    post_warn["show poe controller"] = (
+        "Controller  Maximum   Power         Guard    Management   Status\n"
+        "   0**      740W      38.20W         0W     Class        AT_MODE\n"
+        "   **New PoE software upgrade available.\n"
+    )
+    post_warn["show poe interface"] = (
+        "Interface    Admin       Oper    Pair/Mode  Max        Priority       Power          Class\n"
+        " ge-0/0/0    Enabled     Powered  2P/AT     30.0W      Low            12.4W           4\n"
+        " ge-0/0/4    Enabled     Searching 2P/AT    30.0W      Low             0.0W           0\n"
+    )
+    checks_warn = run_postchecks(pre_base, post_warn, expected_version="23.4R2-S8.13")
+    c_warn_map = {c.name: c for c in checks_warn}
+    assert c_warn_map["poe_delivery_preserved"].passed is True
+    assert c_warn_map["poe_ports_preserved"].severity == "warn"
+    assert c_warn_map["poe_ports_preserved"].hard_stop is False
+    assert "ge-0/0/4" in c_warn_map["poe_ports_preserved"].message
+    assert "legacy-pd" in c_warn_map["poe_ports_preserved"].message
+    assert c_warn_map["poe_controller_firmware"].severity == "warn"
+    assert c_warn_map["poe_controller_firmware"].hard_stop is False
+
+    post_fail = dict(post_warn)
+    post_fail["show poe controller"] = (
+        "Controller  Maximum   Power         Guard    Management   Status\n"
+        "   0        740W       0.00W         0W     Class        DEVICE_FAIL\n"
+    )
+    checks_fail = run_postchecks(pre_base, post_fail, expected_version="23.4R2-S8.13")
+    c_fail_map = {c.name: c for c in checks_fail}
+    assert c_fail_map["poe_controller_firmware"].passed is False
+    assert c_fail_map["poe_controller_firmware"].hard_stop is True

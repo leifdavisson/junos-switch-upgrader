@@ -134,8 +134,10 @@ junos-upgrader precheck --fix --credentials-file credentials.json
 
 What `precheck --fix` does (safely, **without rebooting**):
 1. Runs `request system storage cleanup no-confirm` and deletes stale `/var/tmp/*.tgz` files (while protecting any matching pre-staged package).
-2. Saves the rescue config (`request system configuration rescue save`) if unset.
-3. Re-runs triage in-place and updates your manifest.
+2. If `/.mount` is *still* below the platform storage floor after `storage cleanup`, automatically deletes non-recovery user snapshots (`request system snapshot delete snap.*`) while **never** touching the OAM `recovery.ufs` partition.
+3. Syncs skewed switch clocks (`set date`) so modern `veriexec` ECDSA package signing certificates do not fail with `certificate is not yet valid`.
+4. Saves the rescue config (`request system configuration rescue save`) if unset.
+5. Re-runs triage in-place and updates your manifest.
 
 **How `/tmp` (`tmpfs`) protects EX2300/EX3400 automatically:**  
 Even after cleanup, an EX3400 often has ~400–700 MB free on `/.mount`, while `/.mount/tmp` (`/tmp`) is a **RAM disk (`tmpfs`)** with 500–900 MB free. During `stage`/`upgrade`, `junos-upgrader` automatically detects `tmpfs` headroom and stages the `.tgz` into `/tmp/` (with `no-copy unlink`) so `/.mount` keeps its full free space for unpacking.
@@ -208,8 +210,61 @@ junos-upgrader --verbose --log-file deliverables/debug.log precheck \
 
 Key files to inspect:
 - `deliverables/site-inventory.json` — `state`, `triage_verdict`, `triage_reasons`, and `last_error`.
-- `deliverables/evidence/<site>/<change>/<hostname>/<hop>/pre/` and `post/` — raw Junos CLI captures (`show_system_storage.txt`, `config_landmines.txt`, `config_diff.txt`, `show_poe_controller.txt`).
+- `deliverables/evidence/<site>/<change>/<hostname>/<hop>/pre/` and `post/` — raw Junos CLI captures (`show_system_storage.txt`, `config_landmines.txt`, `config_diff.txt`, `show_poe_controller.txt`, `show_poe_interface.txt`, `high_cpu_processes.txt`).
 - `deliverables/configs/<site>/<hostname>/recovery.txt` — exact IP, netmask, gateway, OAM snapshot version, and loader/USB recovery steps.
+
+---
+
+### Scenario 8: Post-Upgrade Hardening & Juniper Mist Adoption (Phases D & E)
+After all access switches at a campus reach `completed`, standardize baseline security hygiene (`harden`) and optionally onboard brownfield switches into **Juniper Mist Wired Assurance** in monitoring-only mode (`adopt-mist`):
+
+```bash
+# Phase D: Dry-run commit check first, then commit baseline hardening & disable J-Web
+junos-upgrader harden --manifest deliverables/site-inventory.json --site CAMPUS \
+  --credentials-file credentials.json --dns 192.0.2.53 --dns 1.1.1.1 \
+  --ntp 192.0.2.123 --ntp time.cloudflare.com --harden-ssh --disable-jweb --save-rescue --dry-run
+
+junos-upgrader harden --manifest deliverables/site-inventory.json --site CAMPUS \
+  --credentials-file credentials.json --dns 192.0.2.53 --dns 1.1.1.1 \
+  --ntp 192.0.2.123 --ntp time.cloudflare.com --harden-ssh --disable-jweb --save-rescue
+
+# Phase E: Brownfield Juniper Mist adoption (verifies Mist 'Manage Configuration' is OFF,
+# probes switch DNS + outbound TCP/2200 reachability, commits outbound-ssh, and checks ESTABLISHED)
+./adopt-campus-mist.sh --site CAMPUS --manifest deliverables/site-inventory.json
+```
+*(On Windows PowerShell, use `.\prepare-campus-auth.ps1` for 3-step RADIUS-to-local auth cutover and `.\adopt-campus-mist.ps1` for Phase E Mist onboarding.)*
+
+---
+
+### Scenario 9: Field Gotchas & Manual Procedures (EX2300 / EX3400 / EX4100 `23.4R2-Sx`)
+
+`junos-switch-upgrader` automates **read-only detection** for the 4 field conditions below, while keeping the destructive or hardware-altering actions **intentionally manual**:
+
+1. **Severely Fragmented EX2300/EX3400 Flash (U-Boot Bare-Metal USB Format Install)**:
+   - `precheck --fix` automatically purges `/var/tmp/*.tgz`, runs `storage cleanup`, and deletes non-recovery `snap.*` user snapshots—**never** the OAM `recovery.ufs` snapshot.
+   - If a 2 GB eMMC flash partition remains hopelessly full or corrupted, do **not** delete OAM recovery remotely without local console access. Instead, flash Juniper's `junos-install-media-usb-ex-arm-32-*.img.gz` recovery image onto a FAT32 USB drive, connect a serial console (`9600 8N1`), boot the U-Boot USB installer, and restore `deliverables/configs/<site>/<hostname>/config.set.txt` (or `recovery.txt`).
+2. **Single PoE Device Dark After `23.4R2-S4+` Upgrade (`legacy-pd` Capacitive Detection)**:
+   - Starting in **Junos `23.4R2-S4`**, legacy capacitive Powered Device (PD) detection is **disabled by default**. Standard IEEE 802.3af/at phones, APs, and cameras negotiate normally, but pre-standard legacy PDs (older IP wall clocks, intercom speakers, legacy door boards) may remain off.
+   - `postchecks` automatically compares `show poe interface` pre vs. post (`poe_ports_preserved`) and prints a `WARN` listing every exact port (`ge-0/0/<x>`) that stopped drawing power.
+   - **Manual Fix**: Physically verify that `ge-0/0/<x>` feeds a legacy PD (not an unplugged device), then enable `legacy-pd` **on that single port only** (never on `interface all`):
+     ```text
+     configure
+     set poe interface ge-0/0/<x> legacy-pd
+     commit and-quit
+     ```
+3. **PoE Controller Microcode (`DOWNLOAD_REQUIRED` / `DEVICE_FAIL` in `show poe controller`)**:
+   - Junos OS upgrades do **not** automatically flash the PoE microcontroller. `postchecks` (`poe_controller_firmware`) warns when `show poe controller` reports `DOWNLOAD_REQUIRED` or `**New PoE software upgrade available`, and fails on `DEVICE_FAIL`.
+   - **Manual Fix (Dedicated Window Only)**: Flashing PoE controller firmware cuts PoE power to all attached phones/APs for **10–12 minutes**, and interrupting power mid-flash locks the controller in `DEVICE_FAIL`. Run only in a dedicated maintenance window:
+     ```text
+     request system firmware upgrade poe fpc-slot 0
+     ```
+   - **`DEVICE_FAIL` Recovery**: Unplug AC power for 30 seconds (cold boot—a warm CLI reboot will not reset the PoE MCU), then run:
+     ```text
+     request system firmware upgrade poe fpc-slot 0 file /usr/libdata/poe_latest.s19
+     ```
+4. **Cosmetic `WARNING: loader version: 1.2 should be >= 2.0` & Multi-Member Virtual Chassis (`all-members`)**:
+   - **Cosmetic U-Boot Loader Warning**: On EX2300/EX3400 running `23.4R2-Sx`, `show chassis firmware` often prints `WARNING: loader version: 1.2 should be >= 2.0`. Per JTAC, this is purely cosmetic on `arm-32` switches—ignore it.
+   - **Multi-Member Virtual Chassis**: `precheck` (`no_virtual_chassis`) intentionally hard-stops when `vc_members > 1` because multi-member stacks require `request system storage cleanup all-members`, `request system snapshot delete * all-members`, and `request system reboot all-members` (or NSSU) to prevent version-mismatch split-brain. Upgrade multi-member Virtual Chassis stacks using Juniper's dedicated VC procedure.
 
 ---
 

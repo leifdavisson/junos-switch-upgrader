@@ -98,6 +98,10 @@ class FakeJunosTransport:
     config_set_extra: str = ""
     poe_watts_pre: float | None = 15.4
     poe_watts_post: float | None = 15.4
+    poe_controller_extra_post: str = ""
+    poe_interface_pre: str = ""
+    poe_interface_post: str | None = None
+    snapshot_delete_frees_mb: int = 0
     mac_count_pre: int = 4
     mac_count_post: int = 4
     lacp_up_pre: list[str] = field(default_factory=list)
@@ -259,6 +263,11 @@ class FakeJunosTransport:
             return self.var_tmp_output
         if cmd.startswith("request system storage cleanup"):
             return "No files deleted"
+        if cmd == "request system snapshot delete snap.*":
+            if self.snapshot_delete_frees_mb > 0:
+                self.free_storage_mb += self.snapshot_delete_frees_mb
+                return "Deleted snapshot snap.20250101.010101"
+            return "error: no matching snapshots found"
         if cmd == "show system snapshot media internal":
             return self.snapshot_output
         if cmd in (
@@ -304,10 +313,19 @@ class FakeJunosTransport:
             watts = self.poe_watts_post if self._post_reboot else self.poe_watts_pre
             if watts is None or "ex4600" in self.model.lower() or "qfx" in self.model.lower():
                 return "error: command is not valid"
+            extra = (
+                f"\n{self.poe_controller_extra_post}"
+                if (self._post_reboot and self.poe_controller_extra_post)
+                else ""
+            )
             return (
                 "Controller  Maximum   Power         Guard    Management   Status\n"
-                f"   0        124W      {watts:.2f}W          0W     Class        AT_MODE\n"
+                f"   0        124W      {watts:.2f}W          0W     Class        AT_MODE{extra}\n"
             )
+        if cmd == "show poe interface":
+            if self._post_reboot and self.poe_interface_post is not None:
+                return self.poe_interface_post
+            return self.poe_interface_pre
         if cmd == "show ethernet-switching table":
             cnt = self.mac_count_post if self._post_reboot else self.mac_count_pre
             if cnt <= 0:

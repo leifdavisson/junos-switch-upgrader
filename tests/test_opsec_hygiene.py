@@ -54,6 +54,8 @@ def _iter_public_files() -> list[Path]:
         REPO_ROOT / "recover-switch.ps1",
         REPO_ROOT / "prepare-campus-auth.ps1",
         REPO_ROOT / "prepare-campus-auth.sh",
+        REPO_ROOT / "adopt-campus-mist.ps1",
+        REPO_ROOT / "adopt-campus-mist.sh",
         REPO_ROOT / "credentials.example.json",
     ]
     manifests_dir = REPO_ROOT / "manifests"
@@ -64,6 +66,9 @@ def _iter_public_files() -> list[Path]:
     if bundled_data.is_dir():
         targets.extend(sorted(bundled_data.glob("*.yml")))
         targets.extend(sorted(bundled_data.glob("*.yaml")))
+    docs_dir = REPO_ROOT / "docs"
+    if docs_dir.is_dir():
+        targets.extend(sorted(docs_dir.rglob("*.md")))
     targets.extend(sorted((REPO_ROOT / "src").rglob("*.py")))
     targets.extend(sorted((REPO_ROOT / "tests").rglob("*.py")))
     return [p for p in targets if p.is_file()]

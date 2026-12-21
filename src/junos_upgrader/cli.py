@@ -2278,5 +2278,291 @@ def harden_cmd(
         raise click.ClickException(f"{failures} switch(es) failed baseline hardening.")
 
 
+@main.command("adopt-mist")
+@click.option(
+    "--manifest",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_MANIFEST,
+    show_default=True,
+    callback=_manifest_callback,
+)
+@click.option("--site", default=None, help="Filter by site/campus code.")
+@click.option("--host", "hosts", multiple=True, help="Target specific hostname(s) or IP(s).")
+@click.option("--credentials-file", type=click.Path(path_type=Path), default=None)
+@click.option("--username", default=None)
+@click.option(
+    "--password",
+    default=None,
+    envvar="JUNOS_PASSWORD",
+    help="SSH password (prefer --credentials-file, JUNOS_PASSWORD, or --password-stdin).",
+)
+@click.option("--password-stdin", is_flag=True, default=False)
+@click.option("--key-file", default=None)
+@click.option(
+    "--mist-host",
+    default="api.mist.com",
+    envvar="MIST_HOST",
+    show_default=True,
+    help="Juniper Mist regional API host (e.g. api.mist.com, api.gc1.mist.com, api.ac2.mist.com).",
+)
+@click.option(
+    "--org-id",
+    default=None,
+    envvar="MIST_ORG_ID",
+    help="Mist Organization UUID (auto-resolved via `/api/v1/self` when token spans one org).",
+)
+@click.option(
+    "--mist-site",
+    default=None,
+    help="Explicit Mist Site name or UUID (auto-mapped from switch campus code when omitted).",
+)
+@click.option(
+    "--unassigned",
+    is_flag=True,
+    default=False,
+    help="Adopt into Mist Organization Inventory unassigned (do not bind a site_id).",
+)
+@click.option(
+    "--mist-token-stdin",
+    is_flag=True,
+    default=False,
+    help="Read scoped Mist API token (`MIST_API_TOKEN`) from stdin (single line, no terminal echo).",
+)
+@click.option(
+    "--cmd-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional offline file containing Mist `outbound_ssh_cmd` CLI stanzas (skips Mist API calls).",
+)
+@click.option(
+    "--allow-mist-managed-config",
+    is_flag=True,
+    default=False,
+    help="Allow adoption even if Mist Inventory already has 'Manage Configuration' enabled on target serials.",
+)
+@click.option(
+    "--skip-reachability-check",
+    is_flag=True,
+    default=False,
+    help="Skip switch-side DNS + outbound TCP/2200 reachability probe to Mist oc-term.",
+)
+@click.option(
+    "--verify-tunnel/--no-verify-tunnel",
+    default=True,
+    show_default=True,
+    help="Verify `show system connections | match 2200` reaches ESTABLISHED after commit.",
+)
+@click.option(
+    "--save-rescue/--no-save-rescue",
+    default=True,
+    show_default=True,
+    help="Save Junos rescue configuration after committing Mist adoption.",
+)
+@click.option(
+    "--config-dir",
+    type=click.Path(path_type=Path),
+    default=Path("deliverables/configs"),
+    show_default=True,
+)
+@click.option(
+    "--evidence-dir",
+    type=click.Path(path_type=Path),
+    default=Path("deliverables/evidence"),
+    show_default=True,
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Verify Mist monitoring-only safety, switch TCP/2200 reachability, and `commit check` (rolls back).",
+)
+def adopt_mist_cmd(
+    manifest: Path,
+    site: str | None,
+    hosts: tuple[str, ...],
+    credentials_file: Path | None,
+    username: str | None,
+    password: str | None,
+    password_stdin: bool,
+    key_file: str | None,
+    mist_host: str,
+    org_id: str | None,
+    mist_site: str | None,
+    unassigned: bool,
+    mist_token_stdin: bool,
+    cmd_file: Path | None,
+    allow_mist_managed_config: bool,
+    skip_reachability_check: bool,
+    verify_tunnel: bool,
+    save_rescue: bool,
+    config_dir: Path,
+    evidence_dir: Path,
+    dry_run: bool,
+) -> None:
+    """Phase E: Adopt switches into Juniper Mist Wired Assurance (monitoring-only safety check + TCP/2200 verify)."""
+    from junos_upgrader.mist import (
+        MistAdoptionOptions,
+        MistApiClient,
+        apply_mist_adoption,
+        parse_and_validate_mist_commands,
+        redact_mist_commands,
+        resolve_mist_site,
+        verify_switches_monitoring_only_in_mist,
+    )
+
+    if mist_token_stdin and password_stdin:
+        raise click.ClickException(
+            "Cannot combine --password-stdin and --mist-token-stdin on stdin simultaneously."
+        )
+    if unassigned and mist_site:
+        raise click.ClickException("Cannot combine --unassigned and --mist-site.")
+
+    all_switches = _load_inventory_or_exit(manifest)
+    targets = [
+        sw
+        for sw in _filter_switches(
+            all_switches, site=site, model=None, hosts=hosts, include_excluded=True
+        )
+        if sw.state not in (SwitchState.EXCLUDED, SwitchState.REPLACE_RECOMMENDED)
+    ]
+    if not targets:
+        raise click.ClickException("No switches matched the requested filters.")
+
+    resolved_config_dir = _resolve_default_path(config_dir, Path("deliverables/configs"))
+    resolved_evidence_dir = _resolve_default_path(evidence_dir, Path("deliverables/evidence"))
+
+    cmds_by_campus: dict[str, list[str]] = {}
+    site_label_by_campus: dict[str, str] = {}
+
+    if cmd_file is not None:
+        try:
+            offline_cmds = parse_and_validate_mist_commands(cmd_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Invalid --cmd-file {cmd_file}: {exc}") from exc
+        for sw in targets:
+            cmds_by_campus[sw.site] = offline_cmds
+            site_label_by_campus[sw.site] = f"offline ({cmd_file.name})"
+    else:
+        if mist_token_stdin:
+            token = sys.stdin.readline().rstrip("\r\n")
+        else:
+            token = os.environ.get("MIST_API_TOKEN", "").strip()
+            if not token:
+                token = click.prompt("Scoped Juniper Mist API Token", hide_input=True).strip()
+        if not token:
+            raise click.ClickException(
+                "Mist API token is required (set MIST_API_TOKEN, pass --mist-token-stdin, or use --cmd-file)."
+            )
+
+        distinct_campuses = sorted({sw.site for sw in targets})
+        if mist_site and len(distinct_campuses) > 1:
+            raise click.ClickException(
+                f"--mist-site {mist_site!r} cannot be applied across multiple campus codes "
+                f"({', '.join(distinct_campuses)}); pass --site <CAMPUS>."
+            )
+
+        try:
+            client = MistApiClient(token=token, host=mist_host)
+            resolved_org_id, resolved_org_name = client.resolve_org_id(org_id)
+            console.print(
+                f"[cyan]Mist Org verified:[/cyan] {rich_escape(resolved_org_name)} "
+                f"({rich_escape(resolved_org_id)}) via {rich_escape(client.host)}"
+            )
+
+            serial_map = {
+                sw.serial_number.strip().upper(): sw.hostname
+                for sw in targets
+                if sw.serial_number and sw.serial_number.strip()
+            }
+            if serial_map:
+                inv_items = client.list_switch_inventory(resolved_org_id)
+                inv_notes = verify_switches_monitoring_only_in_mist(
+                    inv_items,
+                    serial_map,
+                    allow_mist_managed_config=allow_mist_managed_config,
+                )
+                for note in inv_notes:
+                    console.print(f"  [dim]{rich_escape(note)}[/dim]")
+
+            if unassigned:
+                raw_cmd = client.fetch_outbound_ssh_cmd(resolved_org_id, site_id=None)
+                parsed_cmds = parse_and_validate_mist_commands(raw_cmd)
+                for camp in distinct_campuses:
+                    cmds_by_campus[camp] = parsed_cmds
+                    site_label_by_campus[camp] = "Org Inventory (unassigned)"
+            else:
+                mist_sites = client.list_sites(resolved_org_id)
+                for camp in distinct_campuses:
+                    m_sid, m_sname = resolve_mist_site(
+                        mist_sites, camp, explicit_mist_site=mist_site
+                    )
+                    raw_cmd = client.fetch_outbound_ssh_cmd(resolved_org_id, site_id=m_sid)
+                    cmds_by_campus[camp] = parse_and_validate_mist_commands(raw_cmd)
+                    site_label_by_campus[camp] = f"{m_sname} ({m_sid})"
+                    console.print(
+                        f"  [cyan]Mapped campus[/cyan] {rich_escape(camp or '<default>')} -> "
+                        f"Mist Site [bold]{rich_escape(m_sname)}[/bold] ({rich_escape(m_sid)})"
+                    )
+        except (ValueError, RuntimeError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    creds = _load_creds_or_exit(credentials_file, username, password, password_stdin, key_file)
+    factory = _make_transport_factory(creds)
+    opts = MistAdoptionOptions(
+        reachability_check=not skip_reachability_check,
+        save_rescue=save_rescue,
+        verify_tunnel=verify_tunnel,
+        dry_run=dry_run,
+    )
+
+    sample_cmds = next(iter(cmds_by_campus.values()))
+    console.print(
+        f"[cyan]Prepared {len(sample_cmds)} validated Mist outbound-ssh command(s) for "
+        f"{len(targets)} switch(es){' (DRY-RUN)' if dry_run else ''}.[/cyan]"
+    )
+    for red_line in redact_mist_commands(sample_cmds)[:4]:
+        console.print(f"  [dim]{rich_escape(red_line)}[/dim]")
+
+    failures = 0
+    for sw in targets:
+        campus_cmds = cmds_by_campus[sw.site]
+        site_lbl = site_label_by_campus[sw.site]
+        _progress_status(
+            f"[{sw.hostname}] Adopting into Mist -> {site_lbl} ({sw.management_ip})..."
+        )
+        site_seg = validate_safe_path_segment(sw.site or "default", "site")
+        host_seg = validate_safe_path_segment(sw.hostname, "hostname")
+        sw_ev_dir = ensure_within_directory(
+            resolved_evidence_dir, resolved_evidence_dir / site_seg / host_seg / "mist"
+        )
+
+        transport = factory(sw)
+        try:
+            transport.connect()
+            ok, msg = apply_mist_adoption(
+                transport,
+                campus_cmds,
+                opts,
+                site_name=sw.site or "default",
+                hostname=sw.hostname,
+                config_root=resolved_config_dir,
+                evidence_dir=sw_ev_dir,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            msg = str(exc)
+        finally:
+            transport.disconnect()
+
+        if ok:
+            console.print(f"[green]PASS[/green] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+        else:
+            failures += 1
+            console.print(f"[red]FAIL[/red] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+
+    if failures:
+        raise click.ClickException(f"{failures} switch(es) failed Mist adoption.")
+
+
 if __name__ == "__main__":
     main()

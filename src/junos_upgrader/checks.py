@@ -64,6 +64,7 @@ FAST_DELTA_COMMANDS: list[tuple[str, str]] = [
     ("show_lldp_neighbors.txt", "show lldp neighbors"),
     ("show_spanning_tree_bridge.txt", "show spanning-tree bridge"),
     ("show_poe_controller.txt", "show poe controller"),
+    ("show_poe_interface.txt", "show poe interface"),
     ("show_ethernet_switching_table.txt", "show ethernet-switching table"),
     ("show_lacp_interfaces.txt", "show lacp interfaces"),
     ("config_set.txt", "show configuration | display set | no-more"),
@@ -752,6 +753,23 @@ def check_config_landmines(
     if not telnet_deactivated and _TELNET_RE.search(config_set_text):
         warnings.append("Plaintext `system services telnet` is enabled.")
 
+    jweb_deactivated = bool(
+        re.search(
+            r"^\s*deactivate\s+system(?:\s+services(?:\s+web-management\b)?)?\s*$",
+            config_set_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+    )
+    if not jweb_deactivated and re.search(
+        r"^\s*set\s+system\s+services\s+web-management\b",
+        config_set_text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        warnings.append(
+            "J-Web (`system services web-management`) is enabled — high CVE surface and EX2300/EX3400 "
+            "RAM/flash overhead (remove post-upgrade via `junos-upgrader harden --disable-jweb`)."
+        )
+
     if evidence_dir is not None:
         evidence_dir.mkdir(parents=True, exist_ok=True)
         body = "\n".join(warnings) if warnings else "No configuration landmines detected."
@@ -973,6 +991,40 @@ def auto_cleanup_storage(
     return free_mb, dry_clean
 
 
+def _cleanup_non_recovery_snapshots_if_needed(
+    transport: SwitchTransport,
+    evidence_dir: Path,
+    free_mb: int | None,
+    min_free_mb: int,
+    mounts_out: dict[str, int] | None = None,
+) -> tuple[int | None, bool]:
+    """Delete non-recovery `snap.*` user snapshots ONLY when standard cleanup leaves flash below floor.
+
+    Never touches the OAM `recovery.ufs` snapshot.
+    """
+    if free_mb is not None and free_mb >= min_free_mb:
+        return free_mb, False
+    snap_del_out = transport.run_command("request system snapshot delete snap.*", read_timeout=120)
+    (evidence_dir / "snapshot_user_cleanup.txt").write_text(snap_del_out, encoding="utf-8")
+    lower = snap_del_out.lower()
+    if (
+        not lower.strip()
+        or _CLI_ERROR_RE.search(snap_del_out)
+        or "no matching" in lower
+        or "not found" in lower
+        or snap_del_out.strip().startswith("OK:")
+    ):
+        return free_mb, False
+
+    storage_json = transport.run_command("show system storage | display json")
+    if not storage_json.strip().startswith("{"):
+        storage_json = transport.run_command("show system storage")
+    new_free_mb, parsed_mounts = parse_junos_storage(storage_json)
+    if mounts_out is not None and parsed_mounts:
+        mounts_out.update(parsed_mounts)
+    return (new_free_mb if new_free_mb is not None else free_mb), True
+
+
 def evaluate_hardware_and_fs_triage(
     transport: SwitchTransport,
     switch: SwitchRecord,
@@ -1186,6 +1238,16 @@ def evaluate_hardware_and_fs_triage(
         replace_triggers.append("Optics alarm on SFP/SFP+ link")
 
     # 6. Storage floor (only quarantine as replace-recommended if cleanup was already attempted)
+    if execute_cleanup and (free_mb is None or free_mb < policy.min_free_storage_mb):
+        free_mb, deleted_snaps = _cleanup_non_recovery_snapshots_if_needed(
+            transport,
+            evidence_dir,
+            free_mb,
+            policy.min_free_storage_mb,
+            mounts_out=parsed_mounts,
+        )
+        if deleted_snaps:
+            switch.free_storage_mb = free_mb
     storage_ok = free_mb is not None and free_mb >= policy.min_free_storage_mb
     storage_quarantine = (not storage_ok) and execute_cleanup
     checks.append(
@@ -1337,6 +1399,20 @@ def remediate_precheck_issues(
         )
     else:
         actions.append(f"Executed `request system storage cleanup no-confirm` (free={free_mb} MB).")
+
+    if free_mb is None or free_mb < policy.min_free_storage_mb:
+        free_mb, deleted_snaps = _cleanup_non_recovery_snapshots_if_needed(
+            transport,
+            evidence_dir,
+            free_mb,
+            policy.min_free_storage_mb,
+            mounts_out=parsed_mounts,
+        )
+        if deleted_snaps:
+            switch.free_storage_mb = free_mb
+            actions.append(
+                f"Deleted non-recovery user snapshots (`request system snapshot delete snap.*`; free={free_mb} MB)."
+            )
 
     # 1b. Optional clock sync when switch clock is skewed (prevents veriexec cert validity failures)
     if sync_clock:
@@ -2026,6 +2102,26 @@ def _extract_lldp_pairs(lldp_output: str) -> set[tuple[str, str]]:
     return pairs
 
 
+def _extract_powered_poe_ports(poe_iface_output: str) -> set[str]:
+    """Extract interfaces in `Enabled` + `Powered` state from `show poe interface`."""
+    powered: set[str] = set()
+    if (
+        not poe_iface_output
+        or "not valid" in poe_iface_output.lower()
+        or "error:" in poe_iface_output.lower()
+    ):
+        return powered
+    row_re = re.compile(
+        r"^\s*((?:ge|mge|xe)-\d+/\d+/\d+)\s+enabled\s+powered\b",
+        re.IGNORECASE,
+    )
+    for line in poe_iface_output.splitlines():
+        m = row_re.match(line)
+        if m:
+            powered.add(m.group(1).lower())
+    return powered
+
+
 def _extract_poe_watts(poe_output: str) -> float | None:
     """Extract total PoE power consumption in Watts from `show poe controller`."""
     if not poe_output or "not valid" in poe_output.lower() or "error:" in poe_output.lower():
@@ -2207,8 +2303,9 @@ def run_postchecks(
     )
 
     # PoE power delivery check
+    post_poe_ctrl_raw = post_baseline.get("show poe controller", "")
     pre_poe = _extract_poe_watts(pre_baseline.get("show poe controller", ""))
-    post_poe = _extract_poe_watts(post_baseline.get("show poe controller", ""))
+    post_poe = _extract_poe_watts(post_poe_ctrl_raw)
     if pre_poe is not None and pre_poe >= 5.0:
         if post_poe is None or post_poe < 1.0:
             checks.append(
@@ -2236,6 +2333,65 @@ def run_postchecks(
                     name="poe_delivery_preserved",
                     passed=True,
                     message=f"PoE delivery verified ({pre_poe:.1f}W -> {post_poe:.1f}W).",
+                )
+            )
+
+    # Per-port PoE power preservation check (catches single legacy-pd clock/intercom drops on 23.4R2-S4+)
+    pre_poe_if_raw = pre_baseline.get("show poe interface", "")
+    post_poe_if_raw = post_baseline.get("show poe interface", "")
+    pre_powered_ports = _extract_powered_poe_ports(pre_poe_if_raw)
+    if pre_powered_ports and post_poe_if_raw.strip() and not _CLI_ERROR_RE.search(post_poe_if_raw):
+        post_powered_ports = _extract_powered_poe_ports(post_poe_if_raw)
+        lost_poe_ports = sorted(pre_powered_ports - post_powered_ports)
+        if lost_poe_ports:
+            checks.append(
+                CheckResult(
+                    name="poe_ports_preserved",
+                    passed=True,
+                    hard_stop=False,
+                    severity="warn",
+                    message=(
+                        f"PoE port(s) previously Powered did not resume power: {', '.join(lost_poe_ports)}. "
+                        "On Junos 23.4R2-S4+, pre-standard capacitive PDs (legacy clocks/intercoms) require "
+                        "manual `set poe interface <port> legacy-pd` after verifying the attached device."
+                    ),
+                    details={"lost_ports": lost_poe_ports},
+                )
+            )
+
+    # PoE controller microcode status check (`DOWNLOAD_REQUIRED` warning vs `DEVICE_FAIL` hard-stop)
+    if post_poe_ctrl_raw and not _CLI_ERROR_RE.search(post_poe_ctrl_raw):
+        ctrl_lower = post_poe_ctrl_raw.lower()
+        if "device_fail" in ctrl_lower:
+            checks.append(
+                CheckResult(
+                    name="poe_controller_firmware",
+                    passed=False,
+                    hard_stop=True,
+                    severity="fail",
+                    message=(
+                        "PoE controller reports DEVICE_FAIL! Cold power-cycle the switch and recover via "
+                        "`request system firmware upgrade poe fpc-slot 0 file /usr/libdata/poe_latest.s19` "
+                        "(see OPERATOR_GUIDE.md)."
+                    ),
+                )
+            )
+        elif (
+            "download_required" in ctrl_lower
+            or "new poe software upgrade available" in ctrl_lower
+            or "sw_download" in ctrl_lower
+        ):
+            checks.append(
+                CheckResult(
+                    name="poe_controller_firmware",
+                    passed=True,
+                    hard_stop=False,
+                    severity="warn",
+                    message=(
+                        "PoE controller microcode update available (`show poe controller`). "
+                        "Do NOT flash during tight windows; schedule `request system firmware upgrade poe fpc-slot 0` "
+                        "in a dedicated 20-minute PoE outage window (see OPERATOR_GUIDE.md)."
+                    ),
                 )
             )
 
