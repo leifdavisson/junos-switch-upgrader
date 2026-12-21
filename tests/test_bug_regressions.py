@@ -2663,6 +2663,7 @@ def test_verify_staged_checksum_rejects_nested_subpath_and_scan_under_contents(
 
 def test_windows_portability_helpers_and_ssh_agent_fallback(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify Windows UTF-8 console setup, idle sleep guard, and win32 ssh-agent fallback."""
     import sys
@@ -2720,8 +2721,10 @@ def test_windows_portability_helpers_and_ssh_agent_fallback(
         return _FakeConn()
 
     monkeypatch.setattr(netmiko, "ConnectHandler", _fake_connect)
+    fake_key = tmp_path / "id_ed25519"
+    fake_key.write_text("ENCRYPTED-TEST-KEY-PLACEHOLDER\n", encoding="utf-8")
     tr = jc_mod.NetmikoJunosTransport(
-        "192.0.2.10", [jc_mod.CredentialSet("admin", key_file="~/.ssh/id_ed25519")]
+        "192.0.2.10", [jc_mod.CredentialSet("admin", key_file=str(fake_key))]
     )
     tr.connect()
     assert len(connect_calls) == 2
