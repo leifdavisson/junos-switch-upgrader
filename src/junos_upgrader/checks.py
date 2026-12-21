@@ -218,6 +218,296 @@ def check_system_clock_skew(
     )
 
 
+_RE_CPU_WARN_PCT = 70.0
+_RE_CPU_CRIT_PCT = 95.0
+_RE_TRANSIENT_LOAD5_CEIL = 1.0
+_RE_STARVATION_LOAD5_FLOOR = 2.5
+
+_CLI_IDLE_PCT_RE = re.compile(
+    r"^\s*Idle\s+(\d+(?:\.\d+)?)\s+percent\b", re.IGNORECASE | re.MULTILINE
+)
+_CLI_5MIN_ROW_RE = re.compile(
+    r"^\s*5\s*min\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CLI_LOAD_AVG_RE = re.compile(
+    r"Load averages:\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_TOP_PROC_LINE_RE = re.compile(r"^\s*(\d+)\s+\S+\s+.*?(\d+(?:\.\d+)?)%\s+(.+?)\s*$")
+_IDLE_PROC_RE = re.compile(r"^\[?(?:idle(?::.*)?|swi\d*:.*|intr)\]?$", re.IGNORECASE)
+_INSTALLER_PROC_RE = re.compile(r"(?:^|/|\b)(?:pkg|jinstall|request-package-add)\b", re.IGNORECASE)
+
+_KNOWN_JUNOS_CPU_BUG_DAEMONS: dict[str, str] = {
+    "jdhcpd": (
+        "known Junos 18.x/19.x DHCP daemon CPU spin (commonly triggered by "
+        "`dhcp-service traceoptions`; cleared by upgrade + `harden --clean-debug-traceoptions`)"
+    ),
+    "pfed": "known legacy Junos PFE telemetry/slow-path daemon CPU bug (cleared by upgrade)",
+    "fxpc": "known EX2300/EX3400 FPC slow-path CPU bug on legacy Junos (cleared by upgrade)",
+    "pfesta": "known legacy Junos PFE statistics daemon CPU bug (cleared by upgrade)",
+    "mib2d": "SNMP MIB walk / heavy NMS polling spike on mib2d",
+    "snmpd": "SNMP polling spike on snmpd",
+    "chassisd": "chassisd sensor/transceiver polling spike",
+    "httpd": "J-Web httpd overhead (cleared by `harden --disable-jweb`)",
+    "php": "J-Web PHP worker overhead (cleared by `harden --disable-jweb`)",
+}
+
+
+def _first_float_field(node: dict[str, Any], key: str) -> float | None:
+    raw_list = node.get(key)
+    if isinstance(raw_list, list) and raw_list:
+        first = raw_list[0]
+        raw_val = first.get("data") if isinstance(first, dict) else first
+    elif isinstance(raw_list, dict):
+        raw_val = raw_list.get("data")
+    else:
+        raw_val = raw_list
+    if raw_val is None:
+        return None
+    try:
+        return float(str(raw_val).strip())
+    except ValueError:
+        return None
+
+
+def parse_routing_engine_cpu(
+    re_output: str,
+) -> tuple[float | None, float | None, float | None]:
+    """Parse `(idle_5s_pct, idle_5m_pct, load_avg_5m)` from JSON or CLI `show chassis routing-engine`."""
+    stripped = re_output.strip()
+    if not stripped:
+        return None, None, None
+
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            re_items: list[dict[str, Any]] = []
+            if "multi-routing-engine-results" in data:
+                for res in _as_list(data.get("multi-routing-engine-results")):
+                    if isinstance(res, dict):
+                        for item in _as_list(res.get("multi-routing-engine-item")):
+                            if isinstance(item, dict):
+                                for rei in _as_list(item.get("route-engine-information")):
+                                    if isinstance(rei, dict):
+                                        for re_node in _as_list(rei.get("route-engine")):
+                                            if isinstance(re_node, dict):
+                                                re_items.append(re_node)
+            for rei in _as_list(data.get("route-engine-information")):
+                if isinstance(rei, dict):
+                    for re_node in _as_list(rei.get("route-engine")):
+                        if isinstance(re_node, dict):
+                            re_items.append(re_node)
+
+            if re_items:
+                idle_5s_vals = [
+                    v
+                    for v in (_first_float_field(n, "cpu-idle") for n in re_items)
+                    if v is not None
+                ]
+                idle_5m_vals = [
+                    v
+                    for v in (_first_float_field(n, "cpu-idle2") for n in re_items)
+                    if v is not None
+                ]
+                load5_vals = [
+                    v
+                    for v in (_first_float_field(n, "load-average-five") for n in re_items)
+                    if v is not None
+                ]
+                return (
+                    min(idle_5s_vals) if idle_5s_vals else None,
+                    min(idle_5m_vals) if idle_5m_vals else None,
+                    max(load5_vals) if load5_vals else None,
+                )
+
+    idle_5s: float | None = None
+    idle_5m: float | None = None
+    load_5m: float | None = None
+
+    m_5m = _CLI_5MIN_ROW_RE.search(re_output)
+    if m_5m:
+        idle_5m = float(m_5m.group(1))
+    m_idle = _CLI_IDLE_PCT_RE.search(re_output)
+    if m_idle:
+        idle_5s = float(m_idle.group(1))
+    m_load = _CLI_LOAD_AVG_RE.search(re_output)
+    if m_load:
+        load_5m = float(m_load.group(2))
+    return idle_5s, idle_5m, load_5m
+
+
+def _parse_top_processes(proc_output: str, limit: int = 3) -> list[tuple[int, float, str]]:
+    """Extract top `(pid, wcpu_pct, command)` non-idle processes from `show system processes extensive`."""
+    procs: list[tuple[int, float, str]] = []
+    for raw_line in proc_output.splitlines():
+        m = _TOP_PROC_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        wcpu = float(m.group(2))
+        cmd = m.group(3).strip()
+        # Strip FreeBSD thread suffix like `jdhcpd{jdhcpd}` while keeping readable name
+        clean_cmd = cmd.split("{", 1)[0].strip() or cmd
+        if _IDLE_PROC_RE.match(clean_cmd):
+            continue
+        if wcpu <= 0.0:
+            continue
+        procs.append((pid, wcpu, clean_cmd))
+    procs.sort(key=lambda item: item[1], reverse=True)
+    return procs[:limit]
+
+
+def check_routing_engine_cpu(
+    transport: SwitchTransport,
+    evidence_dir: Path | None = None,
+) -> CheckResult:
+    """Inspect Routing Engine CPU & top daemons to distinguish transient CLI spikes, daemon bugs, and starvation."""
+    re_out = transport.run_command("show chassis routing-engine | display json")
+    if not re_out.strip().startswith("{"):
+        re_txt = transport.run_command("show chassis routing-engine")
+        if re_txt.strip() and not re_txt.strip().startswith("OK:"):
+            re_out = re_txt
+
+    if evidence_dir is not None:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "routing_engine_cpu.txt").write_text(re_out, encoding="utf-8")
+
+    idle_5s, idle_5m, load_5m = parse_routing_engine_cpu(re_out)
+    if idle_5m is None and idle_5s is None:
+        return CheckResult(
+            name="routing_engine_cpu",
+            passed=True,
+            hard_stop=False,
+            severity="info",
+            message="Routing Engine CPU telemetry unavailable or non-standard format.",
+        )
+
+    using_5m = idle_5m is not None
+    effective_idle = idle_5m if idle_5m is not None else (idle_5s or 0.0)
+    busy_pct = round(max(0.0, min(100.0, 100.0 - effective_idle)), 1)
+    load_note = f", load_5m={load_5m:.2f}" if load_5m is not None else ""
+
+    if busy_pct < _RE_CPU_WARN_PCT:
+        window_lbl = "5m avg" if using_5m else "sample"
+        return CheckResult(
+            name="routing_engine_cpu",
+            passed=True,
+            hard_stop=False,
+            severity="info",
+            message=f"Routing Engine CPU normal ({busy_pct:.1f}% busy [{window_lbl}]{load_note}).",
+            details={"busy_pct": busy_pct, "load_5m": load_5m, "using_5m": using_5m},
+        )
+
+    # On Junos 18.x EX3400, `cpu-idle` is an instantaneous 5-second window that spikes during SSH/CLI
+    # queries while `load-average-five` stays well below 1.0. Do not false-alarm on transient CLI spikes.
+    if (
+        not using_5m
+        and busy_pct < _RE_CPU_CRIT_PCT
+        and load_5m is not None
+        and load_5m < _RE_TRANSIENT_LOAD5_CEIL
+    ):
+        return CheckResult(
+            name="routing_engine_cpu",
+            passed=True,
+            hard_stop=False,
+            severity="info",
+            message=(
+                f"Routing Engine 5-min load average normal (load_5m={load_5m:.2f}; "
+                f"transient 5s CLI sample={busy_pct:.1f}% busy)."
+            ),
+            details={
+                "busy_pct": busy_pct,
+                "load_5m": load_5m,
+                "using_5m": False,
+                "transient_cli_spike": True,
+            },
+        )
+
+    proc_out = transport.run_command("show system processes extensive | no-more", read_timeout=60)
+    if evidence_dir is not None:
+        (evidence_dir / "high_cpu_processes.txt").write_text(proc_out, encoding="utf-8")
+
+    top_procs = _parse_top_processes(proc_out, limit=3)
+    top_summary = (
+        ", ".join(f"{cmd} ({wcpu:.1f}%, pid {pid})" for pid, wcpu, cmd in top_procs)
+        if top_procs
+        else "no active user/daemon hog parsed"
+    )
+
+    installer_hog = next(
+        (
+            (pid, wcpu, cmd)
+            for pid, wcpu, cmd in top_procs
+            if _INSTALLER_PROC_RE.search(cmd) and wcpu >= 5.0
+        ),
+        None,
+    )
+    if installer_hog is not None:
+        pid, wcpu, cmd = installer_hog
+        return CheckResult(
+            name="routing_engine_cpu",
+            passed=False,
+            hard_stop=True,
+            severity="fail",
+            message=(
+                f"Active/wedged package installer process `{cmd}` (pid {pid}, {wcpu:.1f}% WCPU) "
+                f"detected with RE CPU at {busy_pct:.1f}%{load_note}; aborting to prevent concurrent install corruption."
+            ),
+            details={"busy_pct": busy_pct, "load_5m": load_5m, "top_processes": top_procs},
+        )
+
+    bug_hint = ""
+    suspected_bug_daemon = ""
+    for _pid, _wcpu, cmd in top_procs:
+        base_name = Path(cmd.split()[0]).name.strip("[]").lower()
+        for daemon_key, hint in _KNOWN_JUNOS_CPU_BUG_DAEMONS.items():
+            if base_name == daemon_key or base_name.startswith(f"{daemon_key}."):
+                suspected_bug_daemon = daemon_key
+                bug_hint = f" Likely {hint}."
+                break
+        if bug_hint:
+            break
+
+    if busy_pct >= _RE_CPU_CRIT_PCT and (load_5m is None or load_5m >= _RE_STARVATION_LOAD5_FLOOR):
+        return CheckResult(
+            name="routing_engine_cpu",
+            passed=False,
+            hard_stop=True,
+            severity="fail",
+            message=(
+                f"Critical Routing Engine CPU starvation ({busy_pct:.1f}% busy{load_note}; "
+                f"top: {top_summary}).{bug_hint} Clear runaway process before `software add` so `mgd` does not stall."
+            ),
+            details={
+                "busy_pct": busy_pct,
+                "load_5m": load_5m,
+                "top_processes": top_procs,
+                "suspected_daemon_bug": suspected_bug_daemon,
+            },
+        )
+
+    return CheckResult(
+        name="routing_engine_cpu",
+        passed=True,
+        hard_stop=False,
+        severity="warn",
+        message=(
+            f"Elevated Routing Engine CPU ({busy_pct:.1f}% busy{load_note}; top: {top_summary})."
+            f"{bug_hint} Captured `high_cpu_processes.txt`; `mgd` headroom sufficient to proceed."
+        ),
+        details={
+            "busy_pct": busy_pct,
+            "load_5m": load_5m,
+            "top_processes": top_procs,
+            "suspected_daemon_bug": suspected_bug_daemon,
+        },
+    )
+
+
 _CLI_ERROR_RE = re.compile(
     r"(?:^\s*error:|syntax error|unknown command|permission denied)",
     re.IGNORECASE | re.MULTILINE,
@@ -1618,6 +1908,9 @@ def run_prechecks(
     # 4b. System clock skew check (prevents `veriexec: certificate is not yet valid` on stale RTC/NTP)
     uptime_out = transport.run_command("show system uptime")
     checks.append(check_system_clock_skew(uptime_out))
+
+    # 4c. Routing Engine CPU & runaway daemon bug inspection (captures top processes if elevated)
+    checks.append(check_routing_engine_cpu(transport, evidence_dir=evidence_dir))
 
     # 5. Console access gate (Core requires console_port unless allow_no_console; transit warns)
     if switch.role.lower() == "core" and not switch.console_port:

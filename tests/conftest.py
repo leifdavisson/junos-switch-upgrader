@@ -104,6 +104,10 @@ class FakeJunosTransport:
     lacp_up_post: list[str] = field(default_factory=list)
     virtual_chassis: bool = False
     uncommitted_changes: bool = False
+    re_cpu_idle: int = 85
+    re_cpu_idle_5m: int | None = None
+    re_load_avg_5m: float = 0.25
+    processes_extensive_output: str = ""
     fail_http_copy: bool = False
     fail_install: bool = False
     fail_reboot: bool = False
@@ -179,6 +183,28 @@ class FakeJunosTransport:
             return (
                 "Part                     Type       Tag         Firmware\n"
                 "FPC 0                    PoE        1           v2.1\n"
+            )
+        if cmd == "show chassis routing-engine | display json":
+            re_node: dict[str, object] = {
+                "cpu-idle": [{"data": str(self.re_cpu_idle)}],
+                "load-average-one": [{"data": f"{self.re_load_avg_5m:.2f}"}],
+                "load-average-five": [{"data": f"{self.re_load_avg_5m:.2f}"}],
+                "load-average-fifteen": [{"data": f"{self.re_load_avg_5m:.2f}"}],
+            }
+            if self.re_cpu_idle_5m is not None:
+                re_node["cpu-idle2"] = [{"data": str(self.re_cpu_idle_5m)}]
+            return json.dumps({"route-engine-information": [{"route-engine": [re_node]}]})
+        if cmd == "show chassis routing-engine":
+            return (
+                f"Routing Engine status:\n"
+                f"    Idle                      {self.re_cpu_idle} percent\n"
+                f"    Load averages:            {self.re_load_avg_5m:.2f}  {self.re_load_avg_5m:.2f}  {self.re_load_avg_5m:.2f}\n"
+            )
+        if cmd == "show system processes extensive | no-more":
+            return self.processes_extensive_output or (
+                "  PID USERNAME  THR PRI NICE   SIZE    RES STATE    TIME    WCPU COMMAND\n"
+                "   11 root        2 155 ki31     0K    16K RUN    120.0H 170.00% [idle]\n"
+                " 1842 root        1  20    0 76432K 24120K select  12:15   2.00% mgd\n"
             )
         if cmd == "show virtual-chassis status":
             if self.virtual_chassis:

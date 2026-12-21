@@ -2854,3 +2854,94 @@ def test_postcheck_ignores_internal_pfe_pfh_and_allows_self_rooted_stp_mac_shift
     checks_bad = run_postchecks(pre_base, post_bad_root, expected_version="21.4R3-S10.13")
     c_map_bad = {c.name: c for c in checks_bad}
     assert c_map_bad["rstp_root_preserved"].passed is False
+
+
+def test_routing_engine_cpu_distinguishes_cli_spike_daemon_bug_and_starvation(
+    tmp_path: Path,
+) -> None:
+    """Verify `routing_engine_cpu` handles transient 5s CLI spikes, 18.x daemon bugs, and wedged installers."""
+    from junos_upgrader.checks import check_routing_engine_cpu, run_prechecks
+
+    _, policies, _ = load_release_catalog(RELEASES_YML)
+    pol = match_platform_policy("ex3400-48p", policies)
+    assert pol is not None
+    hop = pol.hops[0]
+    sw = _make_sw("ACCESS_CPU_SW", "ex3400-48p", "18.1R3-S4.2")
+
+    # 1. Transient 5s CLI spike (82% busy instantaneous, calm 0.46 5-min load avg) -> info, no false alarm
+    tr_spike = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        re_cpu_idle=18,
+        re_load_avg_5m=0.46,
+    )
+    res_spike = check_routing_engine_cpu(tr_spike, evidence_dir=tmp_path / "ev_spike")
+    assert res_spike.passed is True
+    assert res_spike.hard_stop is False
+    assert res_spike.severity == "info"
+    assert res_spike.details is not None and res_spike.details.get("transient_cli_spike") is True
+    assert "show system processes extensive | no-more" not in tr_spike.commands_executed
+
+    # 2. Sustained 81% CPU from known Junos 18.x `jdhcpd` spin -> warn (non-blocking) + process dump saved
+    tr_bug = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        re_cpu_idle=19,
+        re_load_avg_5m=1.85,
+        processes_extensive_output=(
+            "  PID USERNAME  THR PRI NICE   SIZE    RES STATE    TIME    WCPU COMMAND\n"
+            "   11 root        2 155 ki31     0K    16K RUN    412.5H 118.26% [idle]\n"
+            " 1842 root        1  96    0 76432K 24120K RUN    842:15  78.42% jdhcpd{jdhcpd}\n"
+            " 1791 root        2  20    0   142M 48912K kqread 210:44   4.15% pfed\n"
+        ),
+    )
+    ev_bug = tmp_path / "ev_bug"
+    pre_checks = run_prechecks(tr_bug, sw, pol, hop, ev_bug, tmp_path / "cfg_bug")
+    cpu_chk = next(c for c in pre_checks if c.name == "routing_engine_cpu")
+    assert cpu_chk.passed is True
+    assert cpu_chk.hard_stop is False
+    assert cpu_chk.severity == "warn"
+    assert "jdhcpd" in cpu_chk.message
+    assert "dhcp-service traceoptions" in cpu_chk.message
+    assert (ev_bug / "high_cpu_processes.txt").is_file()
+
+    # 3. Wedged concurrent `pkg` installer process under high CPU -> hard-stop fail
+    tr_pkg = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        re_cpu_idle=15,
+        re_load_avg_5m=2.10,
+        processes_extensive_output=(
+            "  PID USERNAME  THR PRI NICE   SIZE    RES STATE    TIME    WCPU COMMAND\n"
+            " 9411 root        1  98    0 88212K 41200K RUN     18:22  81.10% /usr/sbin/pkg add\n"
+        ),
+    )
+    res_pkg = check_routing_engine_cpu(tr_pkg, evidence_dir=tmp_path / "ev_pkg")
+    assert res_pkg.passed is False
+    assert res_pkg.hard_stop is True
+    assert res_pkg.severity == "fail"
+    assert "pkg" in res_pkg.message
+
+    # 4. Critical 98% RE CPU starvation (load_5m >= 2.5) -> hard-stop fail
+    tr_starve = FakeJunosTransport(
+        sw.hostname,
+        sw.model,
+        sw.serial_number,
+        sw.current_version,
+        re_cpu_idle=2,
+        re_load_avg_5m=3.60,
+        processes_extensive_output=(
+            "  PID USERNAME  THR PRI NICE   SIZE    RES STATE    TIME    WCPU COMMAND\n"
+            " 2201 root        1 102    0 96432K 34120K RUN    912:15  96.50% rpd\n"
+        ),
+    )
+    res_starve = check_routing_engine_cpu(tr_starve, evidence_dir=tmp_path / "ev_starve")
+    assert res_starve.passed is False
+    assert res_starve.hard_stop is True
+    assert res_starve.severity == "fail"
