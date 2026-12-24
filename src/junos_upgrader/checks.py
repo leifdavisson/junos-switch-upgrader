@@ -1219,18 +1219,42 @@ def evaluate_hardware_and_fs_triage(
     if crash_bad:
         replace_triggers.append("Core/vmcore crash dumps in /var/crash")
 
-    # 5. Uplink optics alarms (only active ': On' alarms, never ': Off')
+    # 5. Uplink optics alarms (only active ': On' alarms on admin-up ports, never ': Off' or admin-down unused SFPs)
     optics_out = transport.run_command("show interfaces diagnostics optics")
-    optics_bad = bool(_OPTICS_ACTIVE_ALARM_RE.search(optics_out))
+    optics_blocks = re.split(r"(?m)^(?=Physical interface:\s+\S+)", optics_out)
+    optics_alarm_ifaces: list[str] = []
+    optics_untagged_alarm = False
+    for blk in optics_blocks:
+        if not _OPTICS_ACTIVE_ALARM_RE.search(blk):
+            continue
+        m_if = re.match(r"Physical interface:\s+(\S+)", blk.strip())
+        if m_if:
+            optics_alarm_ifaces.append(m_if.group(1))
+        else:
+            optics_untagged_alarm = True
+    if optics_alarm_ifaces:
+        terse_out = transport.run_command("show interfaces terse")
+        admin_down_ifaces = {
+            parts[0]
+            for ln in terse_out.splitlines()
+            if len((parts := ln.split())) >= 3 and parts[1].lower() == "down"
+        }
+        optics_alarm_ifaces = [
+            iface for iface in optics_alarm_ifaces if iface not in admin_down_ifaces
+        ]
+    optics_bad = optics_untagged_alarm or bool(optics_alarm_ifaces)
     checks.append(
         CheckResult(
             name="uplink_optics_health",
             passed=not optics_bad,
             severity="replace" if optics_bad else "info",
             message=(
-                "Optics levels within normal thresholds (or copper only)."
+                "Optics levels within normal thresholds (or copper only / admin-down unused SFPs)."
                 if not optics_bad
-                else "Optics alarm detected (low Rx/Tx power or high laser bias — risk of link loss after reboot)!"
+                else (
+                    "Optics alarm detected on active port(s) "
+                    f"({', '.join(optics_alarm_ifaces) or 'unknown'}) — risk of link loss after reboot!"
+                )
             ),
         )
     )

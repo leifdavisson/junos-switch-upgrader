@@ -284,7 +284,33 @@ junos-upgrader harden --manifest deliverables/site-inventory.json --site CAMPUS 
 | `--max-hops 1` | `upgrade` | Limit to 1 hop at a time (ideal for your first canary switch) |
 | `--batch-size N` | `stage`, `upgrade` | Parallel branch-disjoint switches per wave (start with `1` or `2`) |
 | `--refresh-snapshot` | `upgrade` | Refresh OAM/VMHost recovery snapshot after reaching the final target |
-| `--include-cores` | `stage`, `upgrade` | Include `Core` role switches (excluded by default for safety) |
+| `--include-cores` | `precheck`, `stage`, `upgrade`, `harden` | Include `Core` role switches (excluded by default for safety) |
+
+---
+
+## Field-Tested Playbook & Lessons Learned (50+ Switch Production Rollouts)
+
+These generic operational guardrails come directly from multi-campus K–12 / enterprise EX3400, EX4100 VC, and EX4600 upgrade and Mist onboarding campaigns:
+
+### 1. EX2300 / EX3400 (`18.x → 21.4R3 → 23.4R2`) Flash & OAM Snapshot Guardrails
+- **Pre-Hop-1 Flash Cutoff (`~439 MB`):** Switches under ~439 MB free on `/.mount` can fail Hop 1 (`insufficient space for junos-runtime.tgz`) or boot with `/var` >90% full. Before Hop 1, clear `dhcp_logfile` (`clear log dhcp_logfile`), run `request system storage cleanup no-confirm`, and purge factory `previous` packages via root shell (`pkg setop rm previous; pkg delete old` — frees ~300 MB without touching the OAM recovery snapshot).
+- **Orphaned `15.1X53` `/packages/db/` Dirs Block `23.4R2` Recovery Snapshots:** Even after `pkg delete old`, switches originally upgraded from factory `15.1X53` retain ~65 MB of unmounted `/packages/db/*15.1*` directories that cause `request system snapshot recovery` on `23.4R2` to fail with `mkuzip: No space left on device`. Verify `15.1` is neither mounted nor referenced in `/packages/sets/*`, remove the orphaned directories, **and unlink their dangling optional symlinks under `/packages/sets/active/optional/`** (otherwise `realpath` emits `No such file or directory` during `request system software add`).
+- **Commit `me0` Alarm Ignore BEFORE Hop 1:** Switches on `18.1R3` with unplugged `me0` raise a new `Major: FPC Management0 Ethernet Link Down` alarm immediately upon booting `21.4R3`, halting post-upgrade alarm checks unless `set chassis alarm management-ethernet link-down ignore` is committed prior to Hop 1.
+- **PoE AP / DECT Phone Settle Time:** Pass `--post-settle-seconds 360` (6 min) for classrooms/offices with PoE Wi-Fi APs or DECT VoIP bases; 60 seconds is often too short for APs to finish booting and re-advertising LLDP.
+- **Map Your Controller Laptop First:** Before running a wave on the site hosting your jump laptop, locate your laptop's Ethernet and Wi-Fi MACs across switch MAC/LLDP tables and schedule that switch dead last (or patch into an already-upgraded peer switch).
+
+### 2. EX4600 (`17.3R3 → 20.4R3 → 21.4R3-S12.5`) Host OS + Junos 2-Hop Cookbook
+- **Inspect KVM Host First:** Run `request app-engine host-cmd "df -h"` and `request app-engine host-cmd "uname -a"` (verify `/junos` & `/var` headroom + NTP clock accuracy via `show system uptime` so package signing certs validate cleanly).
+- **Delete Stale `jweb-ex-app` Before Hop 1:** Remove J-Web config (`delete system services web-management`), flash-wearing `dhcp-service traceoptions`, and `request system software delete jweb-ex-app` (zero reboot) before upgrading.
+- **Avoid the `17.3` HTTP `/var` Staging Trap (`443 MB` Limit):** On `17.3R3`, `file copy http://... /var/tmp/<pkg>.tgz` downloads into the login user's staging directory on the `443 MB` `/var` partition first and aborts on `590+ MB` EX4600 bundles. Use **direct SCP** straight to `/var/tmp/` (`1.8 GB` free) and stage **one hop at a time** (keeps `1.2 GB` free in `/var/tmp` during unpack; delete Hop 1 tarball after reboot before SCPing Hop 2).
+- **Mandatory `force-host no-validate`:** Always install with `request system software add /var/tmp/<jinstall-host-ex-4600-*.tgz> force-host no-validate`, then verify **both** `Junos:` **and** `JUNOS Host Software [...]` match in `show version` after the ~9–10 min Host OS + VM reboot. *(Note: Juniper `-limited` packages only remove data-plane IPsec/MACsec — SSH works at full strength, so a `-limited` intermediate hop is safe as a stepping stone to the full standard target release.)*
+- **Fix Deterministic Core STP Root Priority:** Confirm `show spanning-tree bridge` — if access switches won Root at default `32768`, commit `set protocols rstp bridge-priority 4k` on every campus core.
+
+### 3. Virtual Chassis (`EX4100` / `EX4400`) & Mist Cloud Onboarding Notes
+- **VC Config Locking:** When `system commit synchronize` is enabled on a Virtual Chassis, use `configure exclusive` + `commit synchronize` (Junos `configure private` rejects `commit confirmed` on synced VCs). Always configure `virtual-chassis preprovisioned` + `no-split-detection` on 2-member VCs.
+- **Mist VC Virtual MAC & JMA Transition:** Mist assigns a Virtual Chassis a virtual VC MAC (not `fpc0`'s physical MAC) — match inventory by **chassis serial number** as well as MAC. On `23.4R2`, after initial `outbound-ssh` (`TCP/2200`) claim, Mist installs the JMA WebSocket agent (`TCP/443`) and intentionally deactivates `outbound-ssh` (~2–3 min handshake before flipping `connected`).
+- **Long `ssh-rsa` Keys & SSH Rate-Limit:** Use `cmd_verify=False` when pushing Mist's ~500-char `ssh-rsa` public key line (80-column terminal wrap breaks Netmiko echo verification), and add a short retry backoff after committing `system services ssh rate-limit 5` (which briefly restarts `sshd`).
+- **Preserve Post-Quantum SSH on Junos `23.4R2` (`OpenSSH_9.7`):** `23.4R2` already negotiates hybrid post-quantum **`sntrup761x25519-sha512`** (OpenSSH hybrid PQC) as its #1 KEX algorithm by default, while Junos `23.4R2` CLI does not expose `sntrup761x25519-sha512` as a selectable CLI keyword yet (added in `25.4R1`). **Do NOT pin `system services ssh key-exchange` on `23.4R2`** or you will disable PQC — pin OpenSSH ETM `macs` (`hmac-sha2-512-etm`, `hmac-sha2-256-etm`, `umac-128-etm`) instead!
 
 ---
 

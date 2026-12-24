@@ -1106,6 +1106,12 @@ def plan_cmd(
     default=False,
     help="Skip interactive confirmation prompt for --create-fallback-user",
 )
+@click.option(
+    "--include-cores",
+    is_flag=True,
+    default=False,
+    help="Include Core role switches (excluded by default to match stage/upgrade).",
+)
 def precheck_cmd(
     manifest: Path,
     releases: Path | None,
@@ -1131,6 +1137,7 @@ def precheck_cmd(
     fallback_ssh_key: Path | None,
     fallback_password_stdin: bool,
     assume_yes: bool,
+    include_cores: bool,
 ) -> None:
     """Run live pre-upgrade health/FS triage, landmine scan, and recovery.txt export (read-only by default; use --fix for safe remediation)."""
     if purge_previous_pkg and not fix:
@@ -1188,6 +1195,14 @@ def precheck_cmd(
     if switches:
         build_topology_graph(switches)
     targets = _filter_switches(switches, site, model, hosts)
+    if not include_cores:
+        skipped_cores = [sw for sw in targets if sw.role.lower() == "core"]
+        if skipped_cores:
+            console.print(
+                f"[dim]Skipping {len(skipped_cores)} Core switch(es) by default "
+                f"(pass --include-cores to include cores).[/dim]"
+            )
+            targets = [sw for sw in targets if sw.role.lower() != "core"]
     if not targets:
         if hosts:
             raise click.ClickException(
@@ -2163,6 +2178,12 @@ def recover_password_cmd(
     default=False,
     help="Run `commit check` and rollback without committing.",
 )
+@click.option(
+    "--include-cores",
+    is_flag=True,
+    default=False,
+    help="Include Core role switches (excluded by default to match stage/upgrade).",
+)
 def harden_cmd(
     manifest: Path,
     site: str | None,
@@ -2185,6 +2206,7 @@ def harden_cmd(
     enable_lldp: bool,
     save_rescue: bool,
     dry_run: bool,
+    include_cores: bool,
 ) -> None:
     """Apply site-generic post-upgrade baseline hardening (DNS/NTP, SSH, syslog, rescue)."""
     from junos_upgrader.hardening import (
@@ -2221,6 +2243,14 @@ def harden_cmd(
         )
         if sw.state not in (SwitchState.EXCLUDED, SwitchState.REPLACE_RECOMMENDED)
     ]
+    if not include_cores:
+        skipped_cores = [sw for sw in targets if sw.role.lower() == "core"]
+        if skipped_cores:
+            console.print(
+                f"[dim]Skipping {len(skipped_cores)} Core switch(es) by default "
+                f"(pass --include-cores to include cores).[/dim]"
+            )
+            targets = [sw for sw in targets if sw.role.lower() != "core"]
     if not targets:
         raise click.ClickException("No switches matched the requested filters.")
 

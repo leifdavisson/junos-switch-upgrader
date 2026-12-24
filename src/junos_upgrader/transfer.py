@@ -564,7 +564,7 @@ def stage_or_stream_package(
         http_err = ""
         try:
             copy_out = transport.run_command(
-                f"file copy {local_url} {remote_pkg}", read_timeout=300
+                f"file copy {local_url} {remote_pkg}", read_timeout=1200
             )
             if not _http_copy_failed(copy_out):
                 return TransferOutcome(
@@ -581,6 +581,14 @@ def stage_or_stream_package(
             http_err = copy_out.strip() or "empty response"
         except Exception as exc:  # noqa: BLE001
             http_err = str(exc)
+            # Reconnect SSH cleanly so an in-flight `file copy` (e.g. after ReadTimeout)
+            # is terminated via SIGHUP instead of leaving a queued `file delete` in the TTY
+            # buffer that could unlink a subsequent SCP upload to the same path.
+            try:
+                transport.disconnect()
+                transport.connect()
+            except Exception:  # noqa: BLE001
+                pass
 
         _cleanup_remote_partial(transport, remote_pkg)
         if chosen in ("http", "external-http") or local_file is None:

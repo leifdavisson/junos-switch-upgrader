@@ -3046,3 +3046,175 @@ def test_field_gotcha_guards_snap_cleanup_poe_port_diff_poe_mcu_and_jweb(
     c_fail_map = {c.name: c for c in checks_fail}
     assert c_fail_map["poe_controller_firmware"].passed is False
     assert c_fail_map["poe_controller_firmware"].hard_stop is True
+
+
+def test_http_copy_timeout_reconnects_before_cleanup_and_scp_fallback(tmp_path: Path) -> None:
+    """Regression for issue #18: HTTP file copy ReadTimeout must disconnect+reconnect before file delete."""
+    from junos_upgrader.models import HopSpec, PlatformPolicy
+    from junos_upgrader.transfer import stage_or_stream_package
+
+    fw_dir = tmp_path / "firmware"
+    pkg_dir = fw_dir / "juniper" / "ex3400" / "21.4"
+    pkg_dir.mkdir(parents=True)
+    pkg = pkg_dir / "junos-arm-32-21.4R3-S10.13.tgz"
+    pkg.write_bytes(b"fake-junos-pkg")
+    events: list[str] = []
+
+    class FakeServer:
+        def build_http_url(self, target_ip: str, rel_path: str) -> str:
+            return f"http://192.0.2.1:8080/firmware/tok/{rel_path}"
+
+    class TimeoutHttpTransport(FakeJunosTransport):
+        def run_command(self, command: str, read_timeout: int = 60) -> str:
+            if command.startswith("file copy http://"):
+                assert read_timeout >= 1200
+                events.append("http_copy_timeout")
+                raise TimeoutError("simulated Netmiko ReadTimeout at 1200s")
+            if command.startswith("file delete "):
+                events.append("file_delete")
+                return ""
+            return super().run_command(command, read_timeout=read_timeout)
+
+        def disconnect(self) -> None:
+            events.append("disconnect")
+            super().disconnect()
+
+        def connect(self) -> None:
+            events.append("connect")
+            super().connect()
+
+        def scp_put(self, local_path: Path, remote_path: str) -> None:
+            events.append("scp_put")
+
+    sw = _make_sw("SW1", ip="192.0.2.10", model="ex3400-48p", version="18.1R3-S4.2")
+    sw.free_storage_mb = 450
+    sw.tmpfs_free_mb = 800
+    hop = HopSpec("21.4", "21.4R3-S10.13", pkg.name, "md5", "a" * 32)
+    policy = PlatformPolicy(
+        model_pattern="ex3400*",
+        vendor="juniper",
+        role_scope="access",
+        final_target="23.4R2-S8.13",
+        package_family="junos-arm-32",
+        expected_arch="arm-32",
+        prefer_http_stream=False,
+        min_free_storage_mb=400,
+        boot_timeout_seconds=1200,
+        hops=[hop],
+    )
+    tr = TimeoutHttpTransport("SW1", "ex3400-48p", "SN1", "18.1R3-S4.2")
+    outcome = stage_or_stream_package(
+        tr,
+        switch=sw,
+        policy=policy,
+        hop=hop,
+        firmware_dir=fw_dir,
+        server=FakeServer(),  # type: ignore[arg-type]
+        external_base_url="",
+        transfer_mode="auto",
+    )
+    assert outcome.mode_used == "scp-tmpfs"
+    assert events == ["http_copy_timeout", "disconnect", "connect", "file_delete", "scp_put"]
+
+
+def test_optics_triage_ignores_admin_down_unused_sfp_but_flags_admin_up(tmp_path: Path) -> None:
+    """Regression for issue #19: ignore DOM alarms on admin-down unused SFPs; enforce on admin-up."""
+    from junos_upgrader.checks import evaluate_hardware_and_fs_triage
+    from junos_upgrader.models import PlatformPolicy, TriageVerdict
+
+    class OpticsTriageTransport(FakeJunosTransport):
+        def __init__(self, optics_out: str, terse_out: str) -> None:
+            super().__init__("SW1", "ex3400-48p", "SN1", "18.1R3-S4.2")
+            self._optics_out = optics_out
+            self._terse_out = terse_out
+
+        def run_command(self, command: str, read_timeout: int = 60) -> str:
+            if command == "show interfaces diagnostics optics":
+                return self._optics_out
+            if command == "show interfaces terse":
+                return self._terse_out
+            return super().run_command(command, read_timeout=read_timeout)
+
+    policy = PlatformPolicy(
+        model_pattern="ex3400*",
+        vendor="juniper",
+        role_scope="access",
+        final_target="23.4R2-S8.13",
+        package_family="junos-arm-32",
+        expected_arch="arm-32",
+        prefer_http_stream=False,
+        min_free_storage_mb=400,
+        boot_timeout_seconds=1200,
+        hops=[],
+    )
+    mixed_optics = (
+        "Physical interface: xe-0/2/0\n"
+        "    Laser rx power low alarm                : Off\n"
+        "Physical interface: ge-0/2/1\n"
+        "    Laser rx power low alarm                : On\n"
+    )
+    terse_down = (
+        "Interface               Admin Link Proto    Local                 Remote\n"
+        "xe-0/2/0                up    up\n"
+        "ge-0/2/1                down  down\n"
+    )
+    sw_ok = _make_sw("SW1", ip="192.0.2.10", model="ex3400-48p", version="18.1R3-S4.2")
+    verdict_ok, checks_ok = evaluate_hardware_and_fs_triage(
+        OpticsTriageTransport(mixed_optics, terse_down),
+        sw_ok,
+        policy,
+        tmp_path / "ev_ok",
+        tmp_path / "cfg_ok",
+        execute_cleanup=False,
+    )
+    assert verdict_ok != TriageVerdict.REPLACE_RECOMMENDED
+    opt_chk_ok = next(c for c in checks_ok if c.name == "uplink_optics_health")
+    assert opt_chk_ok.passed is True
+
+    terse_up = (
+        "Interface               Admin Link Proto    Local                 Remote\n"
+        "xe-0/2/0                up    up\n"
+        "ge-0/2/1                up    down\n"
+    )
+    sw_bad = _make_sw("SW1", ip="192.0.2.10", model="ex3400-48p", version="18.1R3-S4.2")
+    verdict_bad, checks_bad = evaluate_hardware_and_fs_triage(
+        OpticsTriageTransport(mixed_optics, terse_up),
+        sw_bad,
+        policy,
+        tmp_path / "ev_bad",
+        tmp_path / "cfg_bad",
+        execute_cleanup=False,
+    )
+    assert verdict_bad == TriageVerdict.REPLACE_RECOMMENDED
+    opt_chk_bad = next(c for c in checks_bad if c.name == "uplink_optics_health")
+    assert opt_chk_bad.passed is False
+    assert "ge-0/2/1" in opt_chk_bad.message
+
+
+def test_precheck_and_harden_exclude_cores_by_default(tmp_path: Path) -> None:
+    """Regression for issue #21: precheck and harden exclude Core switches unless --include-cores."""
+    from click.testing import CliRunner
+
+    from junos_upgrader.cli import main
+    from junos_upgrader.inventory import save_inventory
+
+    manifest = tmp_path / "site-inventory.json"
+    core_sw = _make_sw("SITE_CORE_01", ip="192.0.2.1", role="Core", model="ex4600-40f", version="17.3R3-S4.2")
+    core_sw.site = "LAB"
+    save_inventory([core_sw], manifest)
+
+    runner = CliRunner()
+    res_pre = runner.invoke(
+        main,
+        ["precheck", "--manifest", str(manifest), "--site", "LAB"],
+    )
+    assert res_pre.exit_code == 0, res_pre.output
+    assert "Skipping 1 Core switch(es)" in res_pre.output
+
+    res_hard = runner.invoke(
+        main,
+        ["harden", "--manifest", str(manifest), "--site", "LAB", "--dry-run"],
+    )
+    assert res_hard.exit_code != 0
+    assert "Skipping 1 Core switch(es)" in res_hard.output
+    assert "No switches matched" in res_hard.output

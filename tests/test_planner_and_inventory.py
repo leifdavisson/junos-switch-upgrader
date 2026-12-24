@@ -103,14 +103,14 @@ def test_ex3400_ex4600_ex4100_and_ex4400_hop_sequences() -> None:
     assert ex3400_hops[0].install_options == ["no-validate"]
 
     ex4600_hops = compute_remaining_hops("17.3R3-S4.2", ex4600_pol)
-    assert [h.train for h in ex4600_hops] == ["18.2", "19.1", "19.4", "20.4", "21.4R3-S12"]
+    assert [h.train for h in ex4600_hops] == ["18.2", "19.1", "19.4", "20.4", "21.4R3-S12.5"]
     assert all("force-host" in h.install_options for h in ex4600_hops)
 
     # EX4100 and EX4400 include intermediate hops so legacy installs never jump >4 quarters
     assert [h.train for h in compute_remaining_hops("22.1R1.10", ex4100_pol)] == [
         "22.2",
         "23.2",
-        "23.4R2-S8",
+        "23.4R2-S8.13",
     ]
     assert [h.train for h in compute_remaining_hops("21.2R3-S1", ex4400_pol)] == [
         "21.4",
@@ -325,7 +325,7 @@ def test_import_synthetic_crawler_inventory_and_expand_targets(
     assert len([r for r in records if r.state == SwitchState.READY]) == 3
 
     ex4100 = next(r for r in records if r.hostname == "CAMPUS_IDF_B_MGIG")
-    assert ex4100.next_hop == "23.4R2-S8"
+    assert ex4100.next_hop == "23.4R2-S8.13"
 
     transit = next(r for r in records if r.hostname == "CAMPUS_IDF_A_TRANSIT")
     assert "CAMPUS_IDF_A_LEAF" in transit.downstream_switches
