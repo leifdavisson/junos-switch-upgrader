@@ -288,6 +288,64 @@ junos-upgrader harden --manifest deliverables/site-inventory.json --site CAMPUS 
 
 ---
 
+## End-to-End Production Rollout Workflow (Step-by-Step Field Sequence)
+
+This is the exact, battle-tested 8-phase sequence validated across a 50+ switch multi-campus rollout (EX3400 access switches, EX4100 Virtual Chassis, and EX4600 MDF cores):
+
+### Phase 0 — Workstation Bootstrap & Scope Isolation
+1. **Isolate client workspace outside the repo:** Set `$env:JUNOS_UPGRADER_HOME = "C:\Ops-Runs\<client>"` (never store client credentials or manifests inside the Git repo or cloud-synced folders).
+2. **Bootstrap Windows jump host on wired Ethernet (`1 Gbps`):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1 -Fix -FirewallRule `
+     -FirewallRemoteAddress "192.0.2.0/24,198.51.100.0/24,LocalSubnet"
+   ```
+3. **Import inventory & topology:** Run `junos-upgrader init-from-crawler` to build `site-inventory.json` with LLDP topology and automatic exclusion of non-Juniper switches.
+4. **Map your own jump host before touching anything:** Locate your laptop's active NIC MAC(s) across switch MAC/LLDP tables and trace your L3 gateway (`tracert -d`) so the switch and core carrying your jump host are scheduled **dead last**.
+
+### Phase 1 — Firmware Staging & Checksum Verification
+1. Run `junos-upgrader firmware shopping-list --manifest <manifest>` to list exact required packages.
+2. Download signed `.tgz` bundles manually from the vendor portal into `firmware/juniper/<platform>/` and run `junos-upgrader firmware scan` to populate verified MD5 checksums.
+
+### Phase 2 — Pre-Flight & Zero-Reboot Prep (Access Switches, Campus by Campus)
+1. Run read-only `junos-upgrader precheck --manifest <manifest> --site <SITE>` (`Core` switches are skipped automatically by default).
+2. **Eliminate AAA/RADIUS lockout risk (pre-Hop-1):** Push a local `super-user` fallback account + unified `root` password and strip legacy RADIUS using `configure exclusive` → `commit confirmed 3` → test fresh SSH login with the local account → confirm commit → `request system configuration rescue save`.
+3. **Eliminate Hop-1 `me0` alarm halts:** Commit `set chassis alarm management-ethernet link-down ignore` prior to Hop 1.
+4. **Clear EX2300/EX3400 flash headroom (`750+ MB` target):** Clear `dhcp_logfile`, run `request system storage cleanup no-confirm`, purge old `previous` packages (`pkg setop rm previous; pkg delete old`), and remove unmounted orphaned `15.1X53` `/packages/db/*` dirs + dangling `/packages/sets/active/optional/` symlinks so `23.4R2` OAM recovery snapshots succeed cleanly.
+
+### Phase 3 — Access Switch Waves (`EX3400`: `18.x → 21.4R3 → 23.4R2`, Leaf-First)
+1. Run a 1-switch canary (`--batch-size 1`), then scale to `--batch-size 4` campus-by-campus (saving the jump-host's site and switch for last):
+   ```powershell
+   junos-upgrader upgrade --manifest <manifest> --site <SITE> `
+     --credentials-file <creds.json> --change-number CHG-001 --operator <op> `
+     --batch-size 4 --post-settle-seconds 360 --refresh-snapshot
+   ```
+2. If a switch pauses post-check solely on 1–2 sleeping edge workstation ports (`0` alarms, uplink `up/up`, PoE normal, expected version running), verify `pre` vs `post` LLDP/interfaces and safely advance.
+
+### Phase 4 — Virtual Chassis (`EX4100` / `EX4400`)
+1. Remove any conflicting ZTP preprovision groups; standardize `virtual-chassis preprovisioned` + `no-split-detection` + `commit synchronize`.
+2. Use `configure exclusive` + `commit synchronize` for config edits; upgrade all VC members together, refresh OAM recovery snapshots on every FPC, and save rescue.
+
+### Phase 5 — Fleet Hardening & Victory Lap Verification
+1. Apply baseline hardening across upgraded access switches (dual DNS/NTP, timezone, J-Web & debug `traceoptions` removal, stray factory `irb.0` DHCP & `phone-home` removal, syslog rotation, `ssh root-login deny`, legal login banner, LLDP, `auto-snapshot`) — **leave `ssh key-exchange` unset on `23.4R2` to preserve OpenSSH 9.7 hybrid PQC (`sntrup761x25519-sha512`)**.
+2. Run a full parallel **Victory Lap** across every upgraded switch: live `commit check`, `0` active alarms, OAM snapshot version parity, rescue config saved, free flash check, and fresh `.set.txt` + `.conf` backups.
+
+### Phase 6 — Campus MDF Cores (`EX4600`: `17.3R3 → 20.4R3 → 21.4R3-S12.5`, One Core at a Time)
+1. Confirm hub-and-spoke L3 routing (`tracert`) and run **1 canary core first**, keeping the jump-host's core dead last (or onsite with serial console attached).
+2. Pre-check KVM host disk (`request app-engine host-cmd "df -h"`) and NTP clock (`show system uptime`); apply lockout-safe auth prep (`configure exclusive` + `commit confirmed 3`), strip J-Web/traceoptions, commit **`set protocols rstp bridge-priority 4k`** + `me0` alarm ignore + rescue save, and run `request system software delete jweb-ex-app` (zero reboot).
+3. **Hop 1 (`20.4R3`):** Direct SCP `jinstall-host-ex-4600-20.4R3-*.tgz` to `/var/tmp/` (avoids `17.3R3`'s `443 MB` `/var` HTTP staging limit), verify MD5, run `request system software add /var/tmp/<pkg> force-host no-validate` → reboot (~10 min) → verify **both** `Junos:` and `JUNOS Host Software` match + `0` alarms + STP Root `4096` + uplinks `up/up` → delete Hop 1 tarball to restore `1.8 GB` free in `/var/tmp`.
+4. **Hop 2 (`21.4R3-S12.5`):** Direct SCP `jinstall-host-ex-4600-21.4R3-S12.5-signed.tgz` to `/var/tmp/`, verify MD5, run `force-host no-validate` → reboot (~10 min) → verify lockstep `Junos:` + `JUNOS Host Software`, `commit check`, rescue save, clean `/var/tmp`, and save backups.
+
+### Phase 7 — Monitor-Only Cloud Onboarding (Juniper Mist, Pilot Site First)
+1. Store API token in an encrypted local store (Windows DPAPI / OS keyring — never plaintext on disk) and verify monitor-only safety gates across all sites (`no networktemplate_id`, `auto_upgrade=false`, `persist_config_on_device=true`).
+2. Push `outbound-ssh` (`cmd_verify=False` for wrapped `ssh-rsa` lines), save rescue, verify `TCP/2200 ESTABLISHED`, match claimed inventory by **serial + MAC** (essential for Virtual Chassis), assign with `managed=false, disable_auto_config=true`, and verify `status: connected` (allowing ~2–3 min for JMA `TCP/443` WebSocket takeover on `23.4R2`).
+
+### Phase 8 — Post-Engagement OPSEC Scrub & Handoff
+1. Zero-overwrite shred temporary local/cloud credential files and encrypted API token files.
+2. Scan shell command history and persistent environment variables for leaked secrets, and verify exported handoff archives contain zero credentials, API tokens, or password hashes.
+3. Rotate/revoke temporary cloud API tokens, verify cloud Admin MFA/SSO, and hand off runbooks for any offline console recoveries and future managed-config migration.
+
+---
+
 ## Field-Tested Playbook & Lessons Learned (50+ Switch Production Rollouts)
 
 These generic operational guardrails come directly from multi-campus K–12 / enterprise EX3400, EX4100 VC, and EX4600 upgrade and Mist onboarding campaigns:
