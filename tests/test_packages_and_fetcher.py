@@ -389,7 +389,7 @@ def test_pull_signed_urls_ssrf_https_redirects_html_size_and_cleanup(
         "https://cdn.example.net/html-sso-23.4R2-S8.tgz",  # HTML response rejected
         "https://cdn.example.net/oversize-23.4R2-S8.tgz",  # exceeds max_bytes rejected
         "https://cdn.example.net/not-found-23.4R2-S8.tgz",  # 404 isolated
-        "https://cdn.example.net/junos-arm-32-23.4R2-S8.tgz?token=abc",  # valid IPv4!
+        "https://cdn.example.net/junos-arm-32-23.4R2-S8.13.tgz?token=abc",  # valid IPv4!
         "https://mapped-public.example.net/junos-arm-32-23.2R2-S3.tgz?token=xyz",  # valid ::ffff:public!
     ]
     res = pull_signed_urls(urls, fw_dir, rel, policies, max_bytes=len(good_bytes) + 128)
@@ -516,9 +516,9 @@ def test_build_shopping_list_deduplicates_by_arch_and_skips_unparseable_versions
     item = ShoppingListItem(
         family_dir="ex3400",
         portal_slug="EX 3400&x=1",
-        train="23.4R2-S8",
-        target_version="23.4R2-S8",
-        package_filename="junos-arm-32-23.4R2-S8.tgz",
+        train="23.4R2-S8.13",
+        target_version="23.4R2-S8.13",
+        package_filename="junos-arm-32-23.4R2-S8.13.tgz",
         expected_arch="arm-32",
         checksum_type="md5",
         expected_checksum="a" * 32,
@@ -539,9 +539,9 @@ def test_interactive_portal_session_stability_and_missing_watch_dir(
     item = ShoppingListItem(
         family_dir="ex3400",
         portal_slug="EX3400",
-        train="23.4R2-S8",
-        target_version="23.4R2-S8",
-        package_filename="junos-arm-32-23.4R2-S8.tgz",
+        train="23.4R2-S8.13",
+        target_version="23.4R2-S8.13",
+        package_filename="junos-arm-32-23.4R2-S8.13.tgz",
         expected_arch="arm-32",
         checksum_type="md5",
         expected_checksum="REPLACE_WITH_JUNIPER_MD5",
@@ -557,7 +557,7 @@ def test_interactive_portal_session_stability_and_missing_watch_dir(
 
     watch_dir = tmp_path / "downloads"
     watch_dir.mkdir()
-    _make_tgz(watch_dir / "junos-arm-32-23.4R2-S8.tgz", comment="arm-32")
+    _make_tgz(watch_dir / "junos-arm-32-23.4R2-S8.13.tgz", comment="arm-32")
     # Also place an in-progress .crdownload sibling that should NOT be ingested
     _make_tgz(watch_dir / "junos-arm-32-22.2R3-S5.tgz", comment="arm-32")
     (watch_dir / "junos-arm-32-22.2R3-S5.tgz.crdownload").write_bytes(b"partial")
@@ -576,7 +576,7 @@ def test_interactive_portal_session_stability_and_missing_watch_dir(
     )
     assert len(opened) == 1
     assert len(ingested) == 1
-    assert ingested[0]["version"] == "23.4R2-S8"
+    assert ingested[0]["version"] == "23.4R2-S8.13"
 
 
 def test_scan_and_ingest_skips_nested_firmware_dir(tmp_path: Path) -> None:
@@ -586,7 +586,7 @@ def test_scan_and_ingest_skips_nested_firmware_dir(tmp_path: Path) -> None:
 
     downloads = tmp_path / "Downloads"
     fw_dir = downloads / "repo" / "firmware"
-    existing_fw = fw_dir / "juniper" / "ex3400" / "23.4R2-S8" / "junos-arm-32-23.4R2-S8.tgz"
+    existing_fw = fw_dir / "juniper" / "ex3400" / "23.4R2-S8.13" / "junos-arm-32-23.4R2-S8.13.tgz"
     _make_tgz(existing_fw, comment="arm-32")
 
     # Scanning Downloads MUST skip files already inside nested fw_dir

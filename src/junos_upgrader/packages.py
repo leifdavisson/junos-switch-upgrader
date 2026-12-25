@@ -18,7 +18,8 @@ from junos_upgrader.models import CheckResult, HopSpec, PlatformPolicy, SwitchRe
 from junos_upgrader.planner import is_safe_package_filename, parse_junos_version_key
 
 _TGZ_VERSION_RE = re.compile(
-    r"(\d+\.\d+(?:R\d+(?:[-.]S\d+(?:\.\d+)?|\.\d+)?(?:-J\d+)?|X\d+(?:[-.]D\d+(?:\.\d+)?)?(?:-J\d+)?))",
+    r"(\d+\.\d+(?:R\d+(?:[-.]S\d+(?:\.\d+)?|\.\d+)?(?:-J\d+)?|X\d+(?:[-.]D\d+(?:\.\d+)?)?(?:-J\d+)?)"
+    r"(?:-(?:limited|domestic|export))?)",
     re.IGNORECASE,
 )
 _MODEL_LINE_RE = re.compile(r"(?im)^\s*Model:\s*(\S+)")

@@ -61,6 +61,7 @@ class UpgradeOptions:
     reboot_poll_interval: float = 10.0
     reboot_wait_down_seconds: float = 90.0
     post_settle_seconds: float = 60.0
+    allow_access_port_down_count: int = 0
     reconnect_timeout_seconds: float = 60.0
     fast_intermediate_hops: bool = True
     stage_only: bool = False
@@ -392,6 +393,8 @@ def upgrade_single_switch(
                     free_storage_mb=work_sw.free_storage_mb,
                     local_file=local_pkg,
                     external_base_url=opts.firmware_base_url,
+                    var_staging_free_mb=work_sw.var_free_mb,
+                    prefer_direct_scp=policy.prefer_direct_scp,
                 )
                 pkg_mb = (local_pkg.stat().st_size / (1024 * 1024)) if local_pkg else 350.0
                 can_tmpfs = (
@@ -596,6 +599,7 @@ def upgrade_single_switch(
                 post_baseline,
                 expected_version=hop.target_version,
                 diff_output_path=ev_dir / "config_diff.txt",
+                allow_access_port_down_count=opts.allow_access_port_down_count,
             )
             failed_post = [c for c in post_checks if not c.passed and c.hard_stop]
             if failed_post:

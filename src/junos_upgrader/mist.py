@@ -65,13 +65,27 @@ def validate_org_or_site_uuid(value: str, label: str) -> str:
     return cleaned.lower()
 
 
+def normalize_mist_token(token: str) -> str:
+    """Strip surrounding whitespace, matching quotes, and accidental `Authorization: Token` prefixes."""
+    clean = token.strip()
+    if len(clean) >= 2 and clean[0] == clean[-1] and clean[0] in ("'", '"'):
+        clean = clean[1:-1].strip()
+    lower = clean.lower()
+    if lower.startswith("authorization:"):
+        clean = clean.split(":", 1)[1].strip()
+        lower = clean.lower()
+    if lower.startswith("token "):
+        clean = clean[6:].strip()
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Mist API token must be a non-empty single-line string.")
+    return clean
+
+
 class MistApiClient:
     """Minimal stdlib HTTPS client for Juniper Mist brownfield switch adoption."""
 
     def __init__(self, token: str, host: str = "api.mist.com", timeout_s: int = 20) -> None:
-        clean_token = token.strip()
-        if not clean_token or any(ch in clean_token for ch in ("\r", "\n", "\x00")):
-            raise ValueError("Mist API token must be a non-empty single-line string.")
+        clean_token = normalize_mist_token(token)
         self.host = validate_mist_api_host(host)
         self._token = clean_token
         self.timeout_s = timeout_s
@@ -151,6 +165,69 @@ class MistApiClient:
         data = self._get_json(f"/api/v1/orgs/{clean_oid}/sites")
         if not isinstance(data, list):
             raise RuntimeError("Unexpected `/sites` response format from Mist API.")
+        return [item for item in data if isinstance(item, dict)]
+
+    def _put_json(self, path: str, payload: dict[str, Any]) -> Any:
+        if not path.startswith("/api/v1/"):
+            raise ValueError(f"Unexpected Mist API path: {path!r}")
+        url = f"https://{self.host}{path}"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="PUT",
+            headers={
+                "Authorization": f"Token {self._token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "junos-switch-upgrader-mist-adopt",
+            },
+        )
+        try:
+            with urllib.request.urlopen(  # nosec B310
+                req,
+                timeout=self.timeout_s,
+                context=self._ssl_ctx,
+            ) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Mist API PUT {path} failed with HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Mist API connection failed ({self.host}): {exc.reason}") from exc
+        return json.loads(raw) if raw.strip() else {}
+
+    def assign_devices_to_site(
+        self,
+        org_id: str,
+        site_id: str,
+        macs: list[str],
+        *,
+        managed: bool = False,
+        disable_auto_config: bool = True,
+    ) -> dict[str, Any]:
+        """Assign claimed switches to a Mist site (defaults to safe monitor-only mode)."""
+        clean_oid = validate_org_or_site_uuid(org_id, "Organization")
+        clean_sid = validate_org_or_site_uuid(site_id, "Site")
+        norm_macs = [_normalize_mac_hex(m) for m in macs if _normalize_mac_hex(m)]
+        if not norm_macs:
+            raise ValueError("At least one valid MAC address is required for site assignment.")
+        payload = {
+            "op": "assign",
+            "site_id": clean_sid,
+            "macs": norm_macs,
+            "managed": bool(managed),
+            "disable_auto_config": bool(disable_auto_config),
+        }
+        res = self._put_json(f"/api/v1/orgs/{clean_oid}/inventory", payload)
+        return res if isinstance(res, dict) else {}
+
+    def get_site_device_stats(self, org_id: str, site_id: str) -> list[dict[str, Any]]:
+        """Return switch device stats for a Mist site (used to poll `status == 'connected'`)."""
+        validate_org_or_site_uuid(org_id, "Organization")
+        clean_sid = validate_org_or_site_uuid(site_id, "Site")
+        data = self._get_json(f"/api/v1/sites/{clean_sid}/stats/devices", query={"type": "switch"})
+        if not isinstance(data, list):
+            raise RuntimeError("Unexpected `/stats/devices` response format from Mist API.")
         return [item for item in data if isinstance(item, dict)]
 
     def list_switch_inventory(self, org_id: str) -> list[dict[str, Any]]:
@@ -263,25 +340,46 @@ def resolve_mist_site(
     )
 
 
+def _normalize_mac_hex(mac: str) -> str:
+    return re.sub(r"[^0-9a-fA-F]", "", mac or "").lower()
+
+
 def verify_switches_monitoring_only_in_mist(
     inventory_items: list[dict[str, Any]],
     target_serials: dict[str, str],
     *,
+    target_macs: dict[str, str] | None = None,
     allow_mist_managed_config: bool = False,
 ) -> list[str]:
-    """Verify none of `target_serials` (`{SERIAL_UPPER: hostname}`) have Mist config management enabled.
+    """Verify none of `target_serials` (`{SERIAL_UPPER: hostname}`) or `target_macs` have Mist config management enabled.
 
     Returns a list of informational/warning notes, or raises `ValueError` if a switch is marked
     `mist_configured=True` / `managed=True` / `disable_auto_config=False` and `allow_mist_managed_config` is False.
     """
     notes: list[str] = []
     dangerous: list[str] = []
+    expanded_serials: dict[str, str] = {}
+    for raw_sn, host_val in target_serials.items():
+        for part in re.split(r"[,/\s]+", raw_sn.strip().upper()):
+            if part:
+                expanded_serials[part] = host_val
+    norm_macs = {
+        _normalize_mac_hex(k): v for k, v in (target_macs or {}).items() if _normalize_mac_hex(k)
+    }
 
     for entry in inventory_items:
         serial = str(entry.get("serial") or "").strip().upper()
-        if not serial or serial not in target_serials:
+        mac_hex = _normalize_mac_hex(str(entry.get("mac") or ""))
+        vc_mac_hex = _normalize_mac_hex(str(entry.get("vc_mac") or ""))
+        hostname = ""
+        if serial and serial in expanded_serials:
+            hostname = expanded_serials[serial]
+        elif mac_hex and mac_hex in norm_macs:
+            hostname = norm_macs[mac_hex]
+        elif vc_mac_hex and vc_mac_hex in norm_macs:
+            hostname = norm_macs[vc_mac_hex]
+        if not hostname:
             continue
-        hostname = target_serials[serial]
         mist_cfg = entry.get("mist_configured")
         managed = entry.get("managed")
         disable_auto = entry.get("disable_auto_config")
@@ -566,7 +664,8 @@ def apply_mist_adoption(
     try:
         conn.config_mode(config_command="configure exclusive")
         for cmd in full_cmds:
-            conn.send_command(cmd, expect_string=r"#\s*$", read_timeout=30)
+            # Long wrapped ssh-rsa keys in Mist outbound-ssh exceed 80 cols; disable echo verify.
+            conn.send_command(cmd, expect_string=r"#\s*$", read_timeout=30, cmd_verify=False)
 
         check_out = str(conn.send_command("commit check", expect_string=r"#\s*$", read_timeout=120))
         if "configuration check succeeds" not in check_out.lower() or "error:" in check_out.lower():
@@ -626,7 +725,13 @@ def apply_mist_adoption(
             if established:
                 tunnel_note = "; TCP/2200 session ESTABLISHED to Mist cloud"
             else:
-                tunnel_note = "; WARN: TCP/2200 session not yet ESTABLISHED (verify Mist UI inventory / firewall in 60s)"
+                jma_out = transport.run_command(
+                    "show system connections | match 443", read_timeout=20
+                )
+                if "established" in jma_out.lower():
+                    tunnel_note = "; TCP/443 HTTPS session ESTABLISHED (cloud agent/JMA transition may be active)"
+                else:
+                    tunnel_note = "; WARN: TCP/2200 session not yet ESTABLISHED (verify Mist UI inventory / firewall in 60s)"
 
         return (
             True,

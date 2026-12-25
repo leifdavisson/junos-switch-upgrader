@@ -13,11 +13,13 @@ import yaml
 from junos_upgrader.models import HopSpec, PlatformPolicy, SwitchRecord, SwitchState
 
 _JUNOS_R_RE = re.compile(
-    r"^(\d+)\.(\d+)(?:R(\d+)(?:[-.]S(\d+)(?:\.(\d+))?|[-.](\d+))?(?:-J(\d+))?)?$",
+    r"^(\d+)\.(\d+)(?:R(\d+)(?:[-.]S(\d+)(?:\.(\d+))?|[-.](\d+))?(?:-J(\d+))?)?"
+    r"(?:-(?:limited|domestic|export))?$",
     re.IGNORECASE,
 )
 _JUNOS_X_RE = re.compile(
-    r"^(\d+)\.(\d+)X(\d+)(?:[-.]D(\d+)(?:\.(\d+))?)?(?:-J(\d+))?$",
+    r"^(\d+)\.(\d+)X(\d+)(?:[-.]D(\d+)(?:\.(\d+))?)?(?:-J(\d+))?"
+    r"(?:-(?:limited|domestic|export))?$",
     re.IGNORECASE,
 )
 _SAFE_PACKAGE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.tgz$")
@@ -219,6 +221,7 @@ def load_release_catalog(
                 min_free_storage_mb=min_free,
                 boot_timeout_seconds=boot_timeout,
                 prefer_http_stream=bool(cfg.get("prefer_http_stream", False)),
+                prefer_direct_scp=bool(cfg.get("prefer_direct_scp", False)),
                 download_portal_slug=str(cfg.get("download_portal_slug") or ""),
                 bleeding_edge=plat_bleeding,
                 jtac_baseline=str(cfg.get("jtac_baseline") or ""),

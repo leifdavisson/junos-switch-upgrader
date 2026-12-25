@@ -84,6 +84,8 @@ class SwitchDriver(Protocol):
         post_baseline: dict[str, str],
         expected_version: str,
         diff_output_path: Path | None = None,
+        *,
+        allow_access_port_down_count: int = 0,
     ) -> list[CheckResult]: ...
 
     def refresh_recovery_snapshot(

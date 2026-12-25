@@ -305,7 +305,14 @@ class JunosSwitchDriver:
         scan_out = lower_out
         if "notice: 'pending' set will be activated at next reboot" in lower_out:
             scan_out = "\n".join(
-                ln for ln in lower_out.splitlines() if not ln.lstrip().startswith("veriexec:")
+                ln
+                for ln in lower_out.splitlines()
+                if not ln.lstrip().startswith("veriexec:")
+                and not (
+                    "realpath:" in ln
+                    and "no such file or directory" in ln
+                    and "/packages/sets/active/optional/" in ln
+                )
             )
         if not scan_out.strip() or any(tok in scan_out for tok in _INSTALL_FAIL_TOKENS):
             clean_staged = _validated_staged_delete_path(transfer.remote_staged_path)
@@ -335,12 +342,15 @@ class JunosSwitchDriver:
         post_baseline: dict[str, str],
         expected_version: str,
         diff_output_path: Path | None = None,
+        *,
+        allow_access_port_down_count: int = 0,
     ) -> list[CheckResult]:
         return run_postchecks(
             pre_baseline=pre_baseline,
             post_baseline=post_baseline,
             expected_version=expected_version,
             diff_output_path=diff_output_path,
+            allow_access_port_down_count=allow_access_port_down_count,
         )
 
     def refresh_recovery_snapshot(

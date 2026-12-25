@@ -22,6 +22,7 @@ from junos_upgrader.models import (
     TriageVerdict,
 )
 from junos_upgrader.packages import extract_switch_arch, validate_package_match
+from junos_upgrader.planner import parse_junos_version_key
 from junos_upgrader.transfer import SAFE_PACKAGE_FILENAME_RE
 
 BASELINE_COMMANDS: list[tuple[str, str]] = [
@@ -1060,6 +1061,11 @@ def evaluate_hardware_and_fs_triage(
         if tmpfs_mb is None:
             tmpfs_mb = parsed_mounts.get("/tmp")  # nosec B108
         switch.tmpfs_free_mb = tmpfs_mb
+        var_mb = parsed_mounts.get("/var")
+        if var_mb is None:
+            var_mb = parsed_mounts.get("/.mount/var")
+        if var_mb is not None:
+            switch.var_free_mb = var_mb
 
     # 1. Read-only mount check (fail-closed if mount output is empty or permission-denied)
     mount_out = transport.run_command('start shell command "mount"')
@@ -1299,6 +1305,31 @@ def evaluate_hardware_and_fs_triage(
             f"Insufficient storage ({free_mb} MB < {policy.min_free_storage_mb} MB)"
         )
 
+    # 6b. Hypervisor / KVM host disk floor on dual-OS platforms (`jinstall-host-*`)
+    if any(tok in policy.expected_arch.lower() for tok in ("vmhost", "qfx", "ex-4650")):
+        host_df_out = transport.run_command('request app-engine host-cmd "df -h"')
+        host_free_mb = parse_host_disk_free_mb(host_df_out, "/")
+        if host_free_mb is not None:
+            (evidence_dir / "host_df.txt").write_text(host_df_out, encoding="utf-8")
+            host_ok = host_free_mb >= policy.min_free_storage_mb
+            checks.append(
+                CheckResult(
+                    name="host_storage_floor",
+                    passed=host_ok,
+                    hard_stop=not host_ok,
+                    severity="info" if host_ok else "fail",
+                    message=(
+                        f"Host OS root free storage {host_free_mb} MB >= {policy.min_free_storage_mb} MB floor."
+                        if host_ok
+                        else (
+                            f"Host OS root free storage {host_free_mb} MB below "
+                            f'{policy.min_free_storage_mb} MB floor (`request app-engine host-cmd "df -h"`).'
+                        )
+                    ),
+                    details={"host_free_mb": host_free_mb, "min_mb": policy.min_free_storage_mb},
+                )
+            )
+
     # 7. Recovery snapshot info (informational/warning)
     snap_out = transport.run_command("show system snapshot media internal")
     switch.recovery_snapshot = parse_recovery_snapshot(snap_out)
@@ -1376,6 +1407,7 @@ def remediate_precheck_issues(
     needs_fallback_user: bool = False,
     commit_state_clean: bool = True,
     sync_clock: bool = False,
+    ignore_me0_alarm_fix: bool = False,
 ) -> list[str]:
     """Run safe non-rebooting precheck remediations (storage cleanup, optional fallback user, rescue save, optional pkg purge)."""
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -1404,6 +1436,11 @@ def remediate_precheck_issues(
         if tmpfs_mb is None:
             tmpfs_mb = parsed_mounts.get("/tmp")  # nosec B108
         switch.tmpfs_free_mb = tmpfs_mb
+        var_mb = parsed_mounts.get("/var")
+        if var_mb is None:
+            var_mb = parsed_mounts.get("/.mount/var")
+        if var_mb is not None:
+            switch.var_free_mb = var_mb
 
     preserved = {p.strip() for p in (preserve or set()) if p.strip()}
     tmp_list_path = evidence_dir / "var_tmp_list.txt"
@@ -1474,9 +1511,58 @@ def remediate_precheck_issues(
                 created_fallback = True
             actions.append(fb_msg)
 
+    # 2b. Optional `me0` link-down alarm ignore commit when unplugged & commit state is clean
+    committed_me0_fix = False
+    if ignore_me0_alarm_fix and commit_state_clean:
+        conn = getattr(transport, "_conn", None)
+        if conn is not None:
+            try:
+                conn.config_mode(config_command="configure exclusive")
+                conn.send_command(
+                    "set chassis alarm management-ethernet link-down ignore",
+                    expect_string=r"#\s*$",
+                    read_timeout=30,
+                )
+                chk = str(
+                    conn.send_command("commit check", expect_string=r"#\s*$", read_timeout=90)
+                )
+                if "configuration check succeeds" in chk.lower() and "error:" not in chk.lower():
+                    c_out = str(
+                        conn.send_command(
+                            'commit comment "junos-upgrader: ignore unplugged me0 link-down alarm"',
+                            expect_string=r"#\s*$",
+                            read_timeout=90,
+                        )
+                    )
+                    conn.exit_config_mode()
+                    if "commit complete" in c_out.lower() and "error:" not in c_out.lower():
+                        committed_me0_fix = True
+                        actions.append(
+                            "Committed `set chassis alarm management-ethernet link-down ignore`."
+                        )
+                    else:
+                        actions.append(f"Failed to commit me0 alarm ignore: {c_out.strip()[:160]}")
+                else:
+                    conn.send_command("rollback 0", expect_string=r"#\s*$", read_timeout=30)
+                    conn.exit_config_mode()
+                    actions.append(
+                        f"Rolled back me0 alarm ignore (`commit check` failed: {chk.strip()[:160]})."
+                    )
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    conn.send_command("rollback 0", expect_string=r"#\s*$", read_timeout=15)
+                    conn.exit_config_mode()
+                except Exception:  # noqa: BLE001
+                    pass
+                actions.append(f"Skipped me0 alarm ignore commit due to error: {exc}")
+
     # 3. Always query LIVE system alarms (never a stale evidence file) before saving rescue config
     sys_alarms = transport.run_command("show system alarms")
-    if created_fallback or "rescue configuration is not set" in sys_alarms.lower():
+    if (
+        created_fallback
+        or committed_me0_fix
+        or "rescue configuration is not set" in sys_alarms.lower()
+    ):
         rescue_out = transport.run_command(
             "request system configuration rescue save", read_timeout=120
         )
@@ -1524,6 +1610,56 @@ def remediate_precheck_issues(
                 actions.append(
                     "Purged previous Junos pkg set (`pkg setop rm previous` + `pkg delete old`)."
                 )
+                db_ls = transport.run_command(
+                    'start shell command "ls -1 /packages/db"', read_timeout=30
+                )
+                mnt_now = transport.run_command('start shell command "mount"', read_timeout=30)
+                sets_ls = transport.run_command(
+                    'start shell command "ls -la /packages/sets/active /packages/sets/active/boot '
+                    "/packages/sets/previous /packages/sets/previous/boot "
+                    '/packages/sets/pending /packages/sets/pending/boot 2>/dev/null"',
+                    read_timeout=30,
+                )
+                opt_ls = transport.run_command(
+                    'start shell command "ls -la /packages/sets/active/optional 2>/dev/null"',
+                    read_timeout=30,
+                )
+                if (
+                    db_ls.strip()
+                    and not db_ls.strip().startswith("OK:")
+                    and not _CLI_ERROR_RE.search(db_ls)
+                    and mnt_now.strip()
+                    and not _CLI_ERROR_RE.search(mnt_now)
+                ):
+                    orphans = find_orphaned_package_entries(
+                        db_dirs=db_ls.splitlines(),
+                        mounted_output=mnt_now,
+                        sets_refs_output=sets_ls,
+                        optional_symlinks_output=opt_ls,
+                    )
+                    safe_links = [
+                        lk
+                        for lk in orphans["dangling_optional_symlinks"]
+                        if _SAFE_PKG_ENTRY_RE.fullmatch(lk)
+                    ]
+                    safe_dirs = [
+                        dr for dr in orphans["orphaned_db_dirs"] if _SAFE_PKG_ENTRY_RE.fullmatch(dr)
+                    ]
+                    for lk in safe_links:
+                        transport.run_command(
+                            f'start shell command "rm -f /packages/sets/active/optional/{lk}"',
+                            read_timeout=30,
+                        )
+                    for dr in safe_dirs:
+                        transport.run_command(
+                            f'start shell command "rm -rf /packages/db/{dr}"',
+                            read_timeout=60,
+                        )
+                    if safe_links or safe_dirs:
+                        actions.append(
+                            f"Cleaned {len(safe_dirs)} unmounted/unreferenced `/packages/db/` dir(s) "
+                            f"and {len(safe_links)} dangling optional symlink(s)."
+                        )
             storage_json = transport.run_command("show system storage | display json")
             if not storage_json.strip().startswith("{"):
                 storage_json = transport.run_command("show system storage")
@@ -1535,6 +1671,11 @@ def remediate_precheck_issues(
                 if tmpfs_mb is None:
                     tmpfs_mb = post_mounts.get("/tmp")  # nosec B108
                 switch.tmpfs_free_mb = tmpfs_mb
+                var_mb = post_mounts.get("/var")
+                if var_mb is None:
+                    var_mb = post_mounts.get("/.mount/var")
+                if var_mb is not None:
+                    switch.var_free_mb = var_mb
         else:
             actions.append(
                 f"Skipped `--purge-previous-pkg` (unsupported platform {switch.model}; "
@@ -2054,9 +2195,11 @@ def run_prechecks(
             )
         )
 
-    # 6. Cross-train configuration landmine scan & AAA-only SSH lockout gate
+    # 6. Cross-train configuration landmine scan, me0 alarm hygiene & AAA-only SSH lockout gate
     cfg_set = transport.run_command("show configuration | display set | no-more")
+    terse_out = transport.run_command("show interfaces terse")
     checks.extend(check_config_landmines(cfg_set, evidence_dir=evidence_dir))
+    checks.append(check_me0_alarm_hygiene(cfg_set, terse_out))
     checks.append(check_local_ssh_fallback(cfg_set, allow_aaa_only_ssh=allow_aaa_only_ssh))
 
     # 7. Package-to-switch compatibility
@@ -2195,11 +2338,165 @@ def _extract_lacp_up_members(lacp_output: str) -> set[str]:
     return active
 
 
+_HOST_SW_VERSION_RE = re.compile(r"JUNOS Host Software\s*\[([^\]]+)\]", re.IGNORECASE)
+_SAFE_PKG_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PKG_DB_TARGET_RE = re.compile(r"(?:^|/)(?:packages/)?db/([^/\s]+)")
+_DF_UNIT_TO_MB = {"K": 1 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+
+
+def _versions_equivalent(actual: str, expected: str) -> bool:
+    a = (actual or "").strip()
+    b = (expected or "").strip()
+    if not a or not b:
+        return False
+    if a.lower() == b.lower():
+        return True
+    try:
+        return parse_junos_version_key(a) == parse_junos_version_key(b)
+    except ValueError:
+        return False
+
+
+def extract_host_software_version(
+    show_version_text: str, show_version_json: str = ""
+) -> str | None:
+    """Extract `JUNOS Host Software [<ver>]` from text or JSON `show version` on dual-OS platforms."""
+    match = _HOST_SW_VERSION_RE.search(show_version_text or "")
+    if match:
+        return match.group(1).strip()
+    jtxt = (show_version_json or "").strip()
+    if jtxt.startswith("{"):
+        try:
+            vdata = json.loads(jtxt)
+            if isinstance(vdata, dict):
+                sw_info = _extract_json_section(vdata, "software-information")
+                for pkg in _as_list(sw_info.get("package-information")):
+                    if not isinstance(pkg, dict):
+                        continue
+                    comment_nodes = _as_list(pkg.get("comment"))
+                    comment = (
+                        str(comment_nodes[0].get("data", "")).strip()
+                        if comment_nodes and isinstance(comment_nodes[0], dict)
+                        else ""
+                    )
+                    m_json = _HOST_SW_VERSION_RE.search(comment)
+                    if m_json:
+                        return m_json.group(1).strip()
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            pass
+    return None
+
+
+def parse_host_disk_free_mb(host_df_output: str, mount_point: str = "/") -> int | None:
+    """Parse free MB for `mount_point` from hypervisor/host `df -h` or `df -m` output."""
+    target = mount_point.strip() or "/"
+    for line in (host_df_output or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 5 or parts[-1] != target:
+            continue
+        avail = parts[-3]
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KMGT]?)", avail, re.IGNORECASE)
+        if not match:
+            continue
+        val = float(match.group(1))
+        unit = match.group(2).upper()
+        if unit in _DF_UNIT_TO_MB:
+            return int(val * _DF_UNIT_TO_MB[unit])
+        # Assume plain integers are 1K blocks if large, otherwise MB
+        return int(val / 1024) if val > 100000 else int(val)
+    return None
+
+
+def check_me0_alarm_hygiene(config_text: str, interfaces_terse: str) -> CheckResult:
+    """Warn if management interface (`me0`) is link-down without `link-down ignore` configured."""
+    cfg_lower = (config_text or "").lower()
+    has_ignore = "chassis alarm management-ethernet link-down ignore" in cfg_lower
+    me0_admin_up_link_down = False
+    for line in (interfaces_terse or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 3 and parts[0] in ("me0", "me0.0"):
+            if parts[1].lower() == "up" and parts[2].lower() == "down":
+                me0_admin_up_link_down = True
+                break
+    if me0_admin_up_link_down and not has_ignore:
+        return CheckResult(
+            name="me0_alarm_hygiene",
+            passed=False,
+            hard_stop=False,
+            severity="warn",
+            message=(
+                "Management interface `me0` is unplugged (up/down) without "
+                "`set chassis alarm management-ethernet link-down ignore`; "
+                "newer Junos releases raise a Major alarm on boot."
+            ),
+        )
+    return CheckResult(
+        name="me0_alarm_hygiene",
+        passed=True,
+        hard_stop=False,
+        severity="info",
+        message="Management interface alarm hygiene is clean.",
+    )
+
+
+def find_orphaned_package_entries(
+    db_dirs: list[str],
+    mounted_output: str,
+    sets_refs_output: str,
+    optional_symlinks_output: str = "",
+) -> dict[str, list[str]]:
+    """Identify unmounted/unreferenced `/packages/db/` directories and dangling optional symlinks.
+
+    Protects every directory referenced in `mounted_output` or `sets_refs_output` (`active`,
+    `previous`, `pending`), uses exact component matching (never substring matching), and also
+    detects optional symlinks pointing to `/packages/db/<dir>` entries that were already deleted.
+    """
+    active_blob = f"{mounted_output or ''}\n{sets_refs_output or ''}"
+    present_db_dirs: set[str] = set()
+    orphaned_dirs: set[str] = set()
+    for raw_name in db_dirs:
+        name = raw_name.strip().rstrip("/").split("/")[-1]
+        if not name or name in (".", "..") or name.lower().startswith("total "):
+            continue
+        present_db_dirs.add(name)
+        if re.search(rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9._-])", active_blob):
+            continue
+        orphaned_dirs.add(name)
+
+    dangling_links: set[str] = set()
+    for line in (optional_symlinks_output or "").splitlines():
+        if "->" not in line:
+            continue
+        left, right = line.split("->", 1)
+        left_parts = left.strip().split()
+        if not left_parts:
+            continue
+        link_name = left_parts[-1].rstrip("/").split("/")[-1]
+        if not link_name or link_name in (".", ".."):
+            continue
+        target = right.strip()
+        m_db = _PKG_DB_TARGET_RE.search(target)
+        target_db_dir = m_db.group(1) if m_db else target.rstrip("/").split("/")[-1]
+        if not target_db_dir:
+            continue
+        if target_db_dir in orphaned_dirs or (
+            present_db_dirs and target_db_dir not in present_db_dirs
+        ):
+            dangling_links.add(link_name)
+
+    return {
+        "orphaned_db_dirs": sorted(orphaned_dirs),
+        "dangling_optional_symlinks": sorted(dangling_links),
+    }
+
+
 def run_postchecks(
     pre_baseline: dict[str, str],
     post_baseline: dict[str, str],
     expected_version: str,
     diff_output_path: Path | None = None,
+    *,
+    allow_access_port_down_count: int = 0,
 ) -> list[CheckResult]:
     """Compare post-upgrade state against expected version and pre-hop baseline."""
     checks: list[CheckResult] = []
@@ -2207,7 +2504,7 @@ def run_postchecks(
     ver_json = post_baseline.get("show version | display json", "")
     ver_out = post_baseline.get("show version", "")
     live_ver, _ = _extract_version_and_model(ver_json, ver_out)
-    ver_ok = bool(live_ver) and live_ver.lower() == expected_version.strip().lower()
+    ver_ok = bool(live_ver) and _versions_equivalent(live_ver, expected_version)
     checks.append(
         CheckResult(
             name="target_version_active",
@@ -2219,6 +2516,24 @@ def run_postchecks(
             ),
         )
     )
+
+    host_ver = extract_host_software_version(ver_out, ver_json)
+    if host_ver is not None:
+        host_ok = _versions_equivalent(host_ver, expected_version)
+        checks.append(
+            CheckResult(
+                name="host_software_lockstep",
+                passed=host_ok,
+                message=(
+                    f"JUNOS Host Software matches target version {expected_version}."
+                    if host_ok
+                    else (
+                        f"JUNOS Host Software mismatch: expected {expected_version}, "
+                        f"found {host_ver}."
+                    )
+                ),
+            )
+        )
 
     sys_alarms = post_baseline.get("show system alarms", "")
     chas_alarms = post_baseline.get("show chassis alarms", "")
@@ -2258,24 +2573,54 @@ def run_postchecks(
         or bool(_CLI_ERROR_RE.search(post_terse))
         or (not pre_up and not post_up)
     )
-    missing_up = sorted(pre_up - post_up)
-    checks.append(
-        CheckResult(
-            name="interfaces_up_preserved",
-            passed=(not terse_errored) and len(missing_up) == 0,
-            message=(
-                f"All {len(pre_up)} previously up interfaces are up."
-                if (not terse_errored and not missing_up)
-                else (
-                    "Unable to verify interface status (`show interfaces terse` empty or errored)."
-                    if terse_errored
-                    else f"Interfaces failed to return up: {', '.join(missing_up)}"
-                )
-            ),
-        )
-    )
-
     pre_lldp_raw = pre_baseline.get("show lldp neighbors", "")
+    pre_lldp_ifaces = {pair[0].split(".")[0].lower() for pair in _extract_lldp_pairs(pre_lldp_raw)}
+    missing_up = sorted(pre_up - post_up)
+    if terse_errored or not missing_up:
+        checks.append(
+            CheckResult(
+                name="interfaces_up_preserved",
+                passed=(not terse_errored) and len(missing_up) == 0,
+                message=(
+                    f"All {len(pre_up)} previously up interfaces are up."
+                    if (not terse_errored and not missing_up)
+                    else "Unable to verify interface status (`show interfaces terse` empty or errored)."
+                ),
+            )
+        )
+    else:
+        critical_missing = [
+            iface
+            for iface in missing_up
+            if not iface.lower().startswith(("ge-", "mge-"))
+            or iface.split(".")[0].lower() in pre_lldp_ifaces
+        ]
+        edge_missing = [iface for iface in missing_up if iface not in critical_missing]
+        tolerated = (
+            allow_access_port_down_count > 0
+            and not critical_missing
+            and len(edge_missing) <= allow_access_port_down_count
+        )
+        checks.append(
+            CheckResult(
+                name="interfaces_up_preserved",
+                passed=tolerated,
+                hard_stop=not tolerated,
+                severity="warn" if tolerated else "fail",
+                message=(
+                    f"WARN: {len(edge_missing)} non-uplink edge access port(s) stayed down "
+                    f"(within --allow-access-port-down-count={allow_access_port_down_count}): "
+                    f"{', '.join(edge_missing)}"
+                    if tolerated
+                    else f"Interfaces failed to return up: {', '.join(missing_up)}"
+                ),
+                details={
+                    "missing_up": missing_up,
+                    "critical_missing": critical_missing,
+                    "edge_missing": edge_missing,
+                },
+            )
+        )
     post_lldp_raw = post_baseline.get("show lldp neighbors", "")
     lldp_errored = bool(_CLI_ERROR_RE.search(pre_lldp_raw)) or bool(
         _CLI_ERROR_RE.search(post_lldp_raw)

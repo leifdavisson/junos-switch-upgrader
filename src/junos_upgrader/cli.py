@@ -1340,6 +1340,7 @@ def precheck_cmd(
                 else:
                     needs_fb = any(c.name == "local_ssh_fallback" and not c.passed for c in checks)
                 needs_clock = any(c.name == "system_clock_skew" and not c.passed for c in checks)
+                needs_me0_fix = any(c.name == "me0_alarm_hygiene" and not c.passed for c in checks)
                 commit_clean = not any(
                     c.name == "clean_commit_state" and not c.passed for c in checks
                 )
@@ -1356,6 +1357,7 @@ def precheck_cmd(
                     needs_fallback_user=needs_fb,
                     commit_state_clean=commit_clean,
                     sync_clock=needs_clock,
+                    ignore_me0_alarm_fix=needs_me0_fix,
                 )
                 for action in actions:
                     console.print(
@@ -1723,6 +1725,13 @@ def stage_cmd(
     default=60.0,
     show_default=True,
 )
+@click.option(
+    "--allow-access-port-down-count",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Warn instead of failing if up to N non-uplink edge access ports (without LLDP neighbors) stay down after reboot.",
+)
 @click.option("--allow-no-console", is_flag=True)
 @click.option(
     "--refresh-snapshot",
@@ -1789,6 +1798,7 @@ def upgrade_cmd(
     restrict_firmware_clients: bool,
     fast_intermediate: bool,
     post_settle_seconds: float,
+    allow_access_port_down_count: int,
     allow_no_console: bool,
     refresh_snapshot: bool,
     change_number: str,
@@ -1853,6 +1863,7 @@ def upgrade_cmd(
         require_release_notes=not skip_release_notes_gate,
         fast_intermediate_hops=fast_intermediate,
         post_settle_seconds=post_settle_seconds,
+        allow_access_port_down_count=allow_access_port_down_count,
         allow_no_console=allow_no_console,
         refresh_snapshot=refresh_snapshot,
         accept_bleeding_edge=accept_bleeding_edge,
@@ -2173,6 +2184,52 @@ def recover_password_cmd(
     help="Save Junos rescue configuration after committing.",
 )
 @click.option(
+    "--ssh-kex",
+    "ssh_kex",
+    multiple=True,
+    help="Optional SSH key-exchange override (default leaves platform KEX untouched to preserve PQC).",
+)
+@click.option(
+    "--ssh-macs",
+    "ssh_macs",
+    multiple=True,
+    help="Optional SSH MAC algorithm(s) to pin (repeatable).",
+)
+@click.option(
+    "--batch-size",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Number of switches to harden concurrently.",
+)
+@click.option(
+    "--time-zone",
+    default="",
+    help="Optional IANA time zone (e.g. UTC, America/New_York).",
+)
+@click.option(
+    "--login-banner",
+    default="",
+    help="Optional single-line legal login banner message.",
+)
+@click.option(
+    "--strip-factory-irb-dhcp",
+    is_flag=True,
+    default=False,
+    help="Remove factory `interfaces irb unit 0 family inet dhcp`.",
+)
+@click.option(
+    "--strip-phone-home",
+    is_flag=True,
+    default=False,
+    help="Remove factory `system phone-home` stanza.",
+)
+@click.option(
+    "--rstp-bridge-priority",
+    default="",
+    help="Optional RSTP bridge priority (e.g. 4k, 8k) applied only to Core-role switches.",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -2205,10 +2262,20 @@ def harden_cmd(
     ignore_me0_alarm: bool,
     enable_lldp: bool,
     save_rescue: bool,
+    ssh_kex: tuple[str, ...],
+    ssh_macs: tuple[str, ...],
+    batch_size: int,
+    time_zone: str,
+    login_banner: str,
+    strip_factory_irb_dhcp: bool,
+    strip_phone_home: bool,
+    rstp_bridge_priority: str,
     dry_run: bool,
     include_cores: bool,
 ) -> None:
     """Apply site-generic post-upgrade baseline hardening (DNS/NTP, SSH, syslog, rescue)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     from junos_upgrader.hardening import (
         BaselineHardeningOptions,
         apply_baseline_hardening,
@@ -2219,6 +2286,8 @@ def harden_cmd(
         dns_servers=list(dns_servers),
         ntp_servers=list(ntp_servers),
         harden_ssh=harden_ssh,
+        ssh_kex=list(ssh_kex),
+        ssh_macs=list(ssh_macs),
         remove_radius=remove_radius,
         disable_jweb=disable_jweb,
         clean_debug_traceoptions=clean_debug_traceoptions,
@@ -2227,6 +2296,11 @@ def harden_cmd(
         auto_snapshot=auto_snapshot,
         ignore_me0_alarm=ignore_me0_alarm,
         enable_lldp=enable_lldp,
+        time_zone=time_zone,
+        login_banner=login_banner,
+        strip_factory_irb_dhcp=strip_factory_irb_dhcp,
+        strip_phone_home=strip_phone_home,
+        rstp_bridge_priority=rstp_bridge_priority,
         save_rescue=save_rescue,
         dry_run=dry_run,
     )
@@ -2261,9 +2335,39 @@ def harden_cmd(
         f"[cyan]Prepared {len(preview_cmds)} baseline hardening command(s) for "
         f"{len(targets)} switch(es){' (DRY-RUN)' if dry_run else ''}.[/cyan]"
     )
-    failures = 0
-    for sw in targets:
+
+    def _harden_one(sw: SwitchRecord) -> tuple[str, bool, str]:
         _progress_status(f"[{sw.hostname}] Applying baseline hardening ({sw.management_ip})...")
+        sw_opts = (
+            opts
+            if (sw.role.lower() == "core" or not opts.rstp_bridge_priority)
+            else BaselineHardeningOptions(
+                dns_servers=list(opts.dns_servers),
+                ntp_servers=list(opts.ntp_servers),
+                set_ntp_boot_server=opts.set_ntp_boot_server,
+                harden_ssh=opts.harden_ssh,
+                ssh_kex=list(opts.ssh_kex),
+                ssh_macs=list(opts.ssh_macs),
+                remove_radius=opts.remove_radius,
+                disable_jweb=opts.disable_jweb,
+                clean_debug_traceoptions=opts.clean_debug_traceoptions,
+                syslog_archive=opts.syslog_archive,
+                syslog_hosts=list(opts.syslog_hosts),
+                auto_snapshot=opts.auto_snapshot,
+                ignore_me0_alarm=opts.ignore_me0_alarm,
+                enable_lldp=opts.enable_lldp,
+                time_zone=opts.time_zone,
+                login_banner=opts.login_banner,
+                strip_factory_irb_dhcp=opts.strip_factory_irb_dhcp,
+                strip_phone_home=opts.strip_phone_home,
+                rstp_bridge_priority="",
+                save_rescue=opts.save_rescue,
+                commit_confirmed_minutes=opts.commit_confirmed_minutes,
+                verify_login_retries=opts.verify_login_retries,
+                verify_login_backoff_s=opts.verify_login_backoff_s,
+                dry_run=opts.dry_run,
+            )
+        )
         transport = factory(sw)
 
         def _verify_fresh_ssh(
@@ -2289,7 +2393,7 @@ def harden_cmd(
             transport.connect()
             ok, msg, _ = apply_baseline_hardening(
                 transport,
-                opts,
+                sw_opts,
                 verify_login_fn=verify_cb,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2297,15 +2401,144 @@ def harden_cmd(
             msg = str(exc)
         finally:
             transport.disconnect()
+        return sw.hostname, ok, msg
 
+    outcomes: list[tuple[str, bool, str]] = []
+    if batch_size > 1 and len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=batch_size) as pool:
+            futs = [pool.submit(_harden_one, sw) for sw in targets]
+            for fut in as_completed(futs):
+                outcomes.append(fut.result())
+    else:
+        for sw in targets:
+            outcomes.append(_harden_one(sw))
+
+    failures = 0
+    for hostname, ok, msg in sorted(outcomes, key=lambda item: item[0]):
         if ok:
-            console.print(f"[green]PASS[/green] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+            console.print(f"[green]PASS[/green] {rich_escape(hostname)}: {rich_escape(msg)}")
         else:
             failures += 1
-            console.print(f"[red]FAIL[/red] {rich_escape(sw.hostname)}: {rich_escape(msg)}")
+            console.print(f"[red]FAIL[/red] {rich_escape(hostname)}: {rich_escape(msg)}")
 
     if failures:
         raise click.ClickException(f"{failures} switch(es) failed baseline hardening.")
+
+
+@main.command("verify")
+@click.option(
+    "--manifest",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_MANIFEST,
+    show_default=True,
+    callback=_manifest_callback,
+)
+@click.option(
+    "--releases",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option("--site", default=None, help="Filter by site/campus code.")
+@click.option("--host", "hosts", multiple=True, help="Target specific hostname(s) or IP(s).")
+@click.option("--credentials-file", type=click.Path(path_type=Path), default=None)
+@click.option("--username", default=None)
+@click.option("--password", default=None, envvar="JUNOS_PASSWORD")
+@click.option("--password-stdin", is_flag=True, default=False)
+@click.option("--key-file", default=None)
+@click.option("--batch-size", type=click.IntRange(min=1), default=4, show_default=True)
+@click.option(
+    "--output-dir",
+    type=click.Path(path_type=Path),
+    default=Path("deliverables/configs/verify"),
+    show_default=True,
+)
+@click.option(
+    "--json-report",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path to write JSON verification report.",
+)
+@click.option("--expect-no-radius", is_flag=True, default=False)
+@click.option("--expect-no-jweb", is_flag=True, default=False)
+@click.option("--expect-no-traceoptions", is_flag=True, default=False)
+@click.option("--expect-lldp", is_flag=True, default=False)
+@click.option("--save-backups/--no-save-backups", default=True, show_default=True)
+def verify_cmd(
+    manifest: Path,
+    releases: Path | None,
+    site: str | None,
+    hosts: tuple[str, ...],
+    credentials_file: Path | None,
+    username: str | None,
+    password: str | None,
+    password_stdin: bool,
+    key_file: str | None,
+    batch_size: int,
+    output_dir: Path,
+    json_report: Path | None,
+    expect_no_radius: bool,
+    expect_no_jweb: bool,
+    expect_no_traceoptions: bool,
+    expect_lldp: bool,
+    save_backups: bool,
+) -> None:
+    """Read-only parallel fleet verification ('Victory Lap') and backup capture."""
+    from junos_upgrader.verify import VerifyOptions, run_fleet_verify
+
+    releases_path = _resolve_releases_arg(releases)
+    _, policies, _ = load_release_catalog(releases_path)
+    all_switches = _load_inventory_or_exit(manifest)
+    targets = [
+        sw
+        for sw in _filter_switches(
+            all_switches, site=site, model=None, hosts=hosts, include_excluded=True
+        )
+        if sw.state not in (SwitchState.EXCLUDED, SwitchState.REPLACE_RECOMMENDED)
+    ]
+    if not targets:
+        raise click.ClickException("No switches matched the requested filters.")
+
+    creds = _load_creds_or_exit(credentials_file, username, password, password_stdin, key_file)
+    factory = _make_transport_factory(creds)
+    opts = VerifyOptions(
+        batch_size=batch_size,
+        output_dir=_resolve_default_path(output_dir, Path("deliverables/configs/verify")),
+        expect_no_radius=expect_no_radius,
+        expect_no_jweb=expect_no_jweb,
+        expect_no_traceoptions=expect_no_traceoptions,
+        expect_lldp=expect_lldp,
+        save_backups=save_backups,
+    )
+    results = run_fleet_verify(targets, policies, factory, opts)
+
+    table = Table(title=f"Fleet Verification ({len(results)} switch(es))")
+    for col in ("Hostname", "Model", "Live", "Target", "Snapshot", "Alarms", "Status", "Notes"):
+        table.add_column(col)
+    failures = 0
+    for r in results:
+        if not r.passed:
+            failures += 1
+        table.add_row(
+            rich_escape(r.hostname),
+            rich_escape(r.model),
+            rich_escape(r.live_version or "-"),
+            rich_escape(r.target_version or "-"),
+            rich_escape(r.snapshot_version or "-"),
+            str(r.active_alarms),
+            "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]",
+            rich_escape("; ".join(r.messages) if r.messages else "ok"),
+        )
+    console.print(table)
+
+    if json_report is not None:
+        json_report.parent.mkdir(parents=True, exist_ok=True)
+        json_report.write_text(
+            json.dumps([r.to_dict() for r in results], indent=2) + "\n", encoding="utf-8"
+        )
+        console.print(f"[cyan]Saved JSON report to {rich_escape(str(json_report))}[/cyan]")
+
+    if failures:
+        raise click.ClickException(f"{failures} switch(es) failed fleet verification.")
 
 
 @main.command("adopt-mist")
@@ -2504,11 +2737,17 @@ def adopt_mist_cmd(
                 for sw in targets
                 if sw.serial_number and sw.serial_number.strip()
             }
-            if serial_map:
+            mac_map = {
+                sw.mac_address.strip(): sw.hostname
+                for sw in targets
+                if sw.mac_address and sw.mac_address.strip()
+            }
+            if serial_map or mac_map:
                 inv_items = client.list_switch_inventory(resolved_org_id)
                 inv_notes = verify_switches_monitoring_only_in_mist(
                     inv_items,
                     serial_map,
+                    target_macs=mac_map,
                     allow_mist_managed_config=allow_mist_managed_config,
                 )
                 for note in inv_notes:
@@ -2592,6 +2831,120 @@ def adopt_mist_cmd(
 
     if failures:
         raise click.ClickException(f"{failures} switch(es) failed Mist adoption.")
+
+
+@main.command("audit-config-jump")
+@click.argument("config_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--rules",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional YAML file with custom config-jump rules.",
+)
+@click.option(
+    "--write-clean",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional output path for sanitized display-set lines.",
+)
+@click.option(
+    "--json-report",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional output path for structured JSON audit report.",
+)
+def audit_config_jump_cmd(
+    config_file: Path,
+    rules: Path | None,
+    write_clean: Path | None,
+    json_report: Path | None,
+) -> None:
+    """Audit a backed-up display-set config for major-version transition hazards and VC commit-sync."""
+    from junos_upgrader.config_audit import audit_config_jump, load_config_jump_rules
+
+    loaded_rules = load_config_jump_rules(rules) if rules is not None else None
+    report = audit_config_jump(config_file.read_text(encoding="utf-8"), rules=loaded_rules)
+
+    console.print(
+        f"[cyan]Config-jump audit:[/cyan] {len(report.findings)} finding(s); "
+        f"commit synchronize={'ENABLED (use configure exclusive)' if report.commit_synchronize_enabled else 'disabled'}"
+    )
+    for finding in report.findings:
+        color = "yellow" if finding.severity == "warn" else "dim"
+        console.print(
+            f"  [{color}]{rich_escape(finding.rule_id)}[/{color}] "
+            f"(L{finding.line_number}): {rich_escape(finding.message)}"
+        )
+
+    if write_clean is not None:
+        write_clean.parent.mkdir(parents=True, exist_ok=True)
+        write_clean.write_text("\n".join(report.clean_set_lines) + "\n", encoding="utf-8")
+        console.print(f"[green]Wrote clean config lines to {rich_escape(str(write_clean))}[/green]")
+
+    if json_report is not None:
+        json_report.parent.mkdir(parents=True, exist_ok=True)
+        json_report.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        console.print(f"[cyan]Saved JSON report to {rich_escape(str(json_report))}[/cyan]")
+
+
+@main.command("opsec-scrub")
+@click.option(
+    "--workspace",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Workspace root containing temporary credentials (defaults to JUNOS_UPGRADER_HOME or cwd).",
+)
+@click.option(
+    "--deliverables-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory of shareable reports/archives to scan for leaked secrets or password hashes.",
+)
+@click.option(
+    "--execute",
+    is_flag=True,
+    default=False,
+    help="Zero-overwrite and unlink detected workspace secret files (default is read-only dry-run).",
+)
+def opsec_scrub_cmd(
+    workspace: Path | None,
+    deliverables_dir: Path | None,
+    execute: bool,
+) -> None:
+    """Audit workspace, shell history, env vars, and deliverables for secret leaks (default dry-run)."""
+    from junos_upgrader.opsec_scrub import run_opsec_scrub
+
+    ws_root = workspace or Path(os.environ.get("JUNOS_UPGRADER_HOME") or Path.cwd())
+    report = run_opsec_scrub(
+        ws_root,
+        deliverables_dir=deliverables_dir,
+        execute=execute,
+    )
+
+    mode_lbl = "EXECUTE" if execute else "DRY-RUN"
+    console.print(f"[cyan]OPSEC Scrub ({mode_lbl}) on {rich_escape(report.workspace)}[/cyan]")
+    console.print(f"  Secret files found: {len(report.secret_files_found)}")
+    for fp in report.secret_files_found:
+        action = "SHREDDED" if fp in report.secret_files_shredded else "WOULD SHRED"
+        console.print(f"    [{('red' if execute else 'yellow')}]{action}[/] {rich_escape(fp)}")
+    if report.env_keys_set:
+        console.print(
+            f"  [yellow]Active secret env var(s):[/yellow] {', '.join(report.env_keys_set)}"
+        )
+    if report.findings:
+        console.print(f"  [red]Leak finding(s): {len(report.findings)}[/red]")
+        for f in report.findings[:25]:
+            console.print(
+                f"    [{rich_escape(f.source)}] {rich_escape(f.location)} -> {rich_escape(f.rule_id)}"
+            )
+    else:
+        console.print(
+            "  [green]Zero secret/hash leaks detected in scanned history/deliverables.[/green]"
+        )
+
+    console.print("[bold]Off-host cleanup checklist:[/bold]")
+    for item in report.checklist:
+        console.print(f"  - {rich_escape(item)}")
 
 
 if __name__ == "__main__":

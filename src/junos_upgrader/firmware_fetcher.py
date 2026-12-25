@@ -308,10 +308,21 @@ def _update_manifest_checksum(
             updated = True
 
     if updated:
-        _atomic_write_text(
-            releases_path,
-            yaml.safe_dump(raw, sort_keys=False, default_flow_style=False),
-        )
+        dumped = yaml.safe_dump(raw, sort_keys=False, default_flow_style=False)
+        _atomic_write_text(releases_path, dumped)
+        if (
+            releases_path.name == "approved-releases.yml"
+            and releases_path.parent.name == "manifests"
+        ):
+            bundled = (
+                releases_path.parent.parent
+                / "src"
+                / "junos_upgrader"
+                / "data"
+                / "approved-releases.yml"
+            )
+            if bundled.is_file():
+                _atomic_write_text(bundled, dumped)
     return updated
 
 
@@ -362,6 +373,14 @@ def _ingest_single_file(
             file_train = None
 
     matched_entries: list[tuple[PlatformPolicy, HopSpec]] = []
+    superseded_by: list[str] = []
+    cand_key: tuple[int, ...] | None = None
+    if meta.detected_version:
+        try:
+            cand_key = parse_junos_version_key(meta.detected_version)
+        except ValueError:
+            cand_key = None
+
     for policy in policies:
         if file_arch == "unknown":
             # Unknown arch may only match an exact configured package filename, never broad train_match
@@ -377,10 +396,27 @@ def _ingest_single_file(
             exact_name = candidate.name == hop.package_filename
             train_match = file_train is not None and file_train == parse_junos_train(hop.train)
             if exact_name or train_match:
+                if not exact_name and cand_key is not None and hop.target_version:
+                    try:
+                        hop_key = parse_junos_version_key(hop.target_version)
+                        if cand_key < hop_key:
+                            superseded_by.append(f"{policy.model_pattern}:{hop.target_version}")
+                            break
+                    except ValueError:
+                        pass
                 matched_entries.append((policy, hop))
                 break
 
     if not matched_entries:
+        if superseded_by:
+            return {
+                "file": str(candidate),
+                "status": "superseded",
+                "arch": file_arch,
+                "version": meta.detected_version,
+                "md5": meta.md5,
+                "reason": f"Superseded by newer catalog target(s): {', '.join(superseded_by)}",
+            }
         return {
             "file": str(candidate),
             "status": "unmatched",

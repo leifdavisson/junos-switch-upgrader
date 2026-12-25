@@ -452,6 +452,9 @@ def resolve_transfer_mode(
     free_storage_mb: int | None,
     local_file: Path | None,
     external_base_url: str,
+    *,
+    var_staging_free_mb: int | None = None,
+    prefer_direct_scp: bool = False,
 ) -> str:
     """Resolve effective transfer mode consistently across stage and upgrade flows."""
     if transfer_mode not in VALID_TRANSFER_MODES:
@@ -465,6 +468,15 @@ def resolve_transfer_mode(
     if local_file is None and has_external:
         return "external-http"
     pkg_mb = (local_file.stat().st_size / (1024 * 1024)) if local_file else 350.0
+    if local_file is not None and (
+        prefer_direct_scp
+        or (
+            var_staging_free_mb is not None
+            and var_staging_free_mb < int(pkg_mb) + 64
+            and (free_storage_mb is None or free_storage_mb >= int(pkg_mb) + 64)
+        )
+    ):
+        return "scp"
     if policy.prefer_http_stream or (
         free_storage_mb is not None and free_storage_mb < int(pkg_mb * 1.8)
     ):
@@ -499,6 +511,8 @@ def stage_or_stream_package(
         free_storage_mb=switch.free_storage_mb,
         local_file=local_file,
         external_base_url=external_base_url,
+        var_staging_free_mb=switch.var_free_mb,
+        prefer_direct_scp=policy.prefer_direct_scp,
     )
 
     local_url = ""

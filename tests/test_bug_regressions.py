@@ -3199,7 +3199,9 @@ def test_precheck_and_harden_exclude_cores_by_default(tmp_path: Path) -> None:
     from junos_upgrader.inventory import save_inventory
 
     manifest = tmp_path / "site-inventory.json"
-    core_sw = _make_sw("SITE_CORE_01", ip="192.0.2.1", role="Core", model="ex4600-40f", version="17.3R3-S4.2")
+    core_sw = _make_sw(
+        "SITE_CORE_01", ip="192.0.2.1", role="Core", model="ex4600-40f", version="17.3R3-S4.2"
+    )
     core_sw.site = "LAB"
     save_inventory([core_sw], manifest)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -15,6 +16,79 @@ _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
 )
+_SSH_ALGO_RE = re.compile(r"^[A-Za-z0-9._@+-]+$")
+_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
+_RSTP_PRIORITY_VALUES = frozenset(
+    {
+        "0",
+        "4k",
+        "8k",
+        "12k",
+        "16k",
+        "20k",
+        "24k",
+        "28k",
+        "32k",
+        "36k",
+        "40k",
+        "44k",
+        "48k",
+        "52k",
+        "56k",
+        "60k",
+        "4096",
+        "8192",
+        "12288",
+        "16384",
+        "20480",
+        "24576",
+        "28672",
+        "32768",
+        "36864",
+        "40960",
+        "45056",
+        "49152",
+        "53248",
+        "57344",
+        "61440",
+    }
+)
+
+
+def validate_ssh_algorithm(value: str, label: str = "SSH algorithm") -> str:
+    """Validate an SSH algorithm token (rejects whitespace and CLI metacharacters)."""
+    clean = value.strip()
+    if not clean or not _SSH_ALGO_RE.fullmatch(clean):
+        raise ValueError(f"Invalid {label} {value!r}.")
+    return clean
+
+
+def validate_time_zone(value: str) -> str:
+    """Validate an IANA timezone string (e.g. UTC, America/New_York)."""
+    clean = value.strip()
+    if not clean or ".." in clean or not _TIMEZONE_RE.fullmatch(clean):
+        raise ValueError(f"Invalid time zone {value!r}.")
+    return clean
+
+
+def validate_login_banner(value: str) -> str:
+    """Validate a single-line legal login banner string for safe Junos CLI quoting."""
+    clean = value.strip()
+    if not clean:
+        raise ValueError("Login banner must not be empty.")
+    if any(ch in clean for ch in ("\r", "\n", "\x00", '"', ";")):
+        raise ValueError("Login banner must not contain newlines, quotes, semicolons, or NUL.")
+    return clean
+
+
+def validate_rstp_bridge_priority(value: str) -> str:
+    """Validate a Junos RSTP bridge priority (e.g. `4k`, `8k`, `4096`)."""
+    clean = value.strip().lower()
+    if clean not in _RSTP_PRIORITY_VALUES:
+        raise ValueError(
+            f"Invalid RSTP bridge priority {value!r}: expected 4k..60k or 0..61440 in 4096 steps."
+        )
+    return clean
 
 
 def validate_ip_address(value: str, label: str = "IP address") -> str:
@@ -50,6 +124,8 @@ class BaselineHardeningOptions:
     ntp_servers: list[str] = field(default_factory=list)
     set_ntp_boot_server: bool = True
     harden_ssh: bool = True
+    ssh_kex: list[str] = field(default_factory=list)
+    ssh_macs: list[str] = field(default_factory=list)
     remove_radius: bool = False
     disable_jweb: bool = False
     clean_debug_traceoptions: bool = True
@@ -58,8 +134,15 @@ class BaselineHardeningOptions:
     auto_snapshot: bool = True
     ignore_me0_alarm: bool = False
     enable_lldp: bool = True
+    time_zone: str = ""
+    login_banner: str = ""
+    strip_factory_irb_dhcp: bool = False
+    strip_phone_home: bool = False
+    rstp_bridge_priority: str = ""
     save_rescue: bool = True
     commit_confirmed_minutes: int = 3
+    verify_login_retries: int = 3
+    verify_login_backoff_s: float = 2.0
     dry_run: bool = False
 
 
@@ -112,6 +195,19 @@ def build_hardening_commands(
             ]
         )
 
+    # Preserve platform-default SSH key-exchange (including OpenSSH hybrid PQC) unless explicitly overridden.
+    if opts.ssh_kex:
+        validated_kex = [validate_ssh_algorithm(k, "SSH key-exchange") for k in opts.ssh_kex]
+        cmds.append("delete system services ssh key-exchange")
+        for alg in validated_kex:
+            cmds.append(f"set system services ssh key-exchange {alg}")
+
+    if opts.ssh_macs:
+        validated_macs = [validate_ssh_algorithm(m, "SSH MAC") for m in opts.ssh_macs]
+        cmds.append("delete system services ssh macs")
+        for alg in validated_macs:
+            cmds.append(f"set system services ssh macs {alg}")
+
     if opts.disable_jweb:
         cmds.append("delete system services web-management")
 
@@ -133,6 +229,23 @@ def build_hardening_commands(
 
     if opts.enable_lldp:
         cmds.append("set protocols lldp interface all")
+
+    if opts.time_zone:
+        cmds.append(f"set system time-zone {validate_time_zone(opts.time_zone)}")
+
+    if opts.login_banner:
+        cmds.append(f'set system login message "{validate_login_banner(opts.login_banner)}"')
+
+    if opts.strip_factory_irb_dhcp:
+        cmds.append("delete interfaces irb unit 0 family inet dhcp")
+
+    if opts.strip_phone_home:
+        cmds.append("delete system phone-home")
+
+    if opts.rstp_bridge_priority:
+        cmds.append(
+            f"set protocols rstp bridge-priority {validate_rstp_bridge_priority(opts.rstp_bridge_priority)}"
+        )
 
     return cmds
 
@@ -214,7 +327,15 @@ def apply_baseline_hardening(
             if "commit complete" not in confirmed_out.lower() or "error:" in confirmed_out.lower():
                 return False, f"commit confirmed failed: {confirmed_out.strip()}", commands
 
-            v_ok, v_msg = verify_login_fn()
+            v_ok = False
+            v_msg = "not attempted"
+            attempts = max(1, opts.verify_login_retries)
+            for attempt in range(attempts):
+                v_ok, v_msg = verify_login_fn()
+                if v_ok:
+                    break
+                if attempt < attempts - 1 and opts.verify_login_backoff_s > 0:
+                    time.sleep(opts.verify_login_backoff_s * (attempt + 1))
             if not v_ok:
                 try:
                     conn.config_mode(config_command="configure exclusive")
